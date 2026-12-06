@@ -2922,6 +2922,11 @@ void MainWindow::OnGameListAddDirectory() {
 }
 
 void MainWindow::OnGameListShowList(bool show) {
+    if (kiosk) { // kiosken visas i stället för spellistan, även när listan är tom
+        game_list->hide();
+        game_list_placeholder->hide();
+        return;
+    }
     if (emulation_running && ui->action_Single_Window_Mode->isChecked())
         return;
     game_list->setVisible(show);
