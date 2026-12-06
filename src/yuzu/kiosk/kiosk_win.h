@@ -23,7 +23,7 @@ quint32 Launch(const Game& g, QString* error);
 QString GameFolder(const Game& g);
 
 /// Målet för en genväg (.lnk), eller tom sträng.
-QString LnkTarget(const QString& lnk);
+QString LnkTarget(const QString& lnk, QString* args = nullptr, QString* workdir = nullptr);
 
 /// Alla processer som hör till spelet: samma programnamn, program i mappen, eller barn till dem.
 QSet<quint32> GamePids(const QString& process, const QString& folder, quint32 root_pid);

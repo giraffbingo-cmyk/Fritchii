@@ -223,6 +223,7 @@ bool Config::Load(const QString& p) {
         g.year = Str(o, "year");
         g.developer = Str(o, "developer");
         g.description = Str(o, "description");
+        g.savedir = ExpandEnv(Str(o, "savedir"));
         g.session_minutes = o.contains(QStringLiteral("session_minutes"))
                                 ? Num(o, "session_minutes", -1)
                                 : -1;

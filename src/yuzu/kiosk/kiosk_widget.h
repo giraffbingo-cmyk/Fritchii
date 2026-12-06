@@ -33,6 +33,8 @@ struct Host {
     std::function<void(bool)> show_emu_menus; // Witchs menyrad (inställningar m.m.)
     std::function<void()> enter_fullscreen;   // huvudfönstret i helskärm, utan ram
     std::function<void()> quit;               // stäng Witch
+    std::function<QString()> nand_dir;               // emulatorns NAND-mapp
+    std::function<QStringList()> switch_save_dirs;   // det körande spelets sparmappar, relativt nand_dir
 };
 
 class KioskWidget : public QWidget {
@@ -68,6 +70,7 @@ private:
         Pin,      // PIN-kod för att avsluta
         Confirm,  // ”Vill du avsluta kiosken?”
         Dialog,   // inställningar eller spel öppet
+        SaveList, // välj en sparning att ladda
     };
 
     struct Running {
@@ -82,6 +85,7 @@ private:
         bool warned = false;
         bool closing = false;
         QString close_reason;
+        int save_kind = 0; // Saves::Kind
     };
 
     struct Button {
@@ -117,6 +121,12 @@ private:
     void BringFront();
     void LowerWindow();
     void AskConfirm(const QString& action);
+    void SaveNow();
+    void OpenLoadList();
+    void LoadChosen();
+    void DrawSaveList(QPainter& p);
+    QStringList PauseIds() const;
+    QString SavesRoot() const;
     void Select(int index);
     void Nav(const QString& dir);
     void ChangeColumns(int delta);
@@ -167,6 +177,13 @@ private:
     int pause_focus = 0;
     int confirm_focus = 1; // Avbryt är förvalt
     QString confirm_action;
+    int list_focus = 0;
+    std::vector<std::pair<QString, QString>> load_entries; // sökväg, text
+    struct PendingLoad {
+        Game game;
+        QString entry;
+    };
+    std::unique_ptr<PendingLoad> pending_load;
     QString pin_text;
     QString pin_action;
     int header_focus = -1; // ⧉ på kontrollen: knapparna i rubrikraden

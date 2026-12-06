@@ -124,7 +124,7 @@ std::vector<HWND> WindowsOf(const QSet<quint32>& pids, bool include_hidden = fal
 
 } // namespace
 
-QString LnkTarget(const QString& lnk) {
+QString LnkTarget(const QString& lnk, QString* args, QString* workdir) {
     const HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     QString out;
     IShellLinkW* link = nullptr;
@@ -136,6 +136,18 @@ QString LnkTarget(const QString& lnk) {
                 wchar_t buf[MAX_PATH * 2]{};
                 if (SUCCEEDED(link->GetPath(buf, int(std::size(buf)), nullptr, 0))) {
                     out = QString::fromWCharArray(buf);
+                }
+                if (args) {
+                    wchar_t a[2048]{};
+                    if (SUCCEEDED(link->GetArguments(a, int(std::size(a))))) {
+                        *args = QString::fromWCharArray(a);
+                    }
+                }
+                if (workdir) {
+                    wchar_t w[MAX_PATH * 2]{};
+                    if (SUCCEEDED(link->GetWorkingDirectory(w, int(std::size(w))))) {
+                        *workdir = QString::fromWCharArray(w);
+                    }
                 }
             }
             file->Release();
@@ -516,7 +528,7 @@ void Unlock(const QString& backup_file) {
 
 #else // inte Windows: kiosken visar bara Switch-spel
 
-QString LnkTarget(const QString&) {
+QString LnkTarget(const QString&, QString*, QString*) {
     return {};
 }
 quint32 Launch(const Game&, QString* error) {

@@ -76,6 +76,7 @@
 #include <QClipboard>
 #include <QDesktopServices>
 #include <QDir>
+#include <QDirIterator>
 #include <QElapsedTimer>
 #include <QEventLoop>
 #include <QFileDialog>
@@ -1294,6 +1295,30 @@ void MainWindow::SetupKiosk() {
     };
     host.show_emu_menus = [this](bool on) { ui->menubar->setVisible(on); };
     host.enter_fullscreen = [this] { EnterKioskFullscreen(); };
+    host.nand_dir = [] {
+        return QString::fromStdString(Common::FS::GetEdenPathString(Common::FS::EdenPath::NANDDir));
+    };
+    host.switch_save_dirs = [this] {
+        // det körande spelets sparmappar: <NAND>/user/save/…/<program-id>
+        QStringList out;
+        if (!emulation_running) {
+            return out;
+        }
+        const QString tid =
+            QStringLiteral("%1")
+                .arg(QtCommon::system->GetApplicationProcessProgramID(), 16, 16, QLatin1Char('0'))
+                .toUpper();
+        const QDir nand(QString::fromStdString(Common::FS::GetEdenPathString(Common::FS::EdenPath::NANDDir)));
+        QDirIterator it(nand.filePath(QStringLiteral("user/save")), QDir::Dirs | QDir::NoDotAndDotDot,
+                        QDirIterator::Subdirectories);
+        while (it.hasNext()) {
+            it.next();
+            if (it.fileName().compare(tid, Qt::CaseInsensitive) == 0) {
+                out << nand.relativeFilePath(it.filePath());
+            }
+        }
+        return out;
+    };
     host.quit = [this] {
         kiosk_quit = true;
         close();

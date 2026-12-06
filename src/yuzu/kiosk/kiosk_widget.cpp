@@ -8,6 +8,7 @@
 
 #include <QCoreApplication>
 #include <QDateTime>
+#include <QDir>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonObject>
@@ -21,6 +22,7 @@
 #include <QWheelEvent>
 
 #include "yuzu/kiosk/kiosk_dialogs.h"
+#include "yuzu/kiosk/kiosk_saves.h"
 #include "yuzu/kiosk/kiosk_win.h"
 
 namespace Kiosk {
@@ -205,6 +207,7 @@ void KioskWidget::LaunchSwitch(const Game& g) {
     run->is_switch = true;
     run->start_ms = NowMs();
     run->limit_minutes = g.session_minutes >= 0 ? g.session_minutes : cfg.s.session_minutes;
+    run->save_kind = int(Saves::Kind::Files);
     state = State::Switch;
     setVisible(false); // Witch visar sin laddningsbild och sedan spelet
     host.boot_switch(file);
@@ -218,6 +221,7 @@ void KioskWidget::LaunchSwitch(const Game& g) {
 }
 
 void KioskWidget::LaunchPc(Game g) {
+    const Game original = g;
     // genvägar: ta reda på vilket program den startar, så att kiosken ser när spelet stängs
     if (g.process.isEmpty() && g.path.toLower().endsWith(QStringLiteral(".lnk"))) {
         const QString target = Win::LnkTarget(ExpandEnv(g.path));
@@ -225,6 +229,34 @@ void KioskWidget::LaunchPc(Game g) {
             g.process = QFileInfo(target).fileName();
             cfg.SetGameField(g, QStringLiteral("process"), g.process);
             cfg.games[size_t(selected)].process = g.process;
+        }
+    }
+    // retrospel i VICE eller RetroArch: starta emulatorn så att kiosken kan spara läget
+    int save_kind = g.savedir.isEmpty() ? int(Saves::Kind::None) : int(Saves::Kind::Files);
+    {
+        QString exe = ExpandEnv(g.path), lnk_args, lnk_dir;
+        if (exe.toLower().endsWith(QStringLiteral(".lnk"))) {
+            exe = Win::LnkTarget(exe, &lnk_args, &lnk_dir);
+        }
+        const bool vice = Saves::IsVice(exe), ra = Saves::IsRetroArch(exe);
+        if (vice || ra) {
+            QStringList args = vice ? Saves::ViceArgs() : Saves::RetroArchArgs(cfg.folder);
+            static const QRegularExpression split(QStringLiteral("\"([^\"]*)\"|(\\S+)"));
+            auto it = split.globalMatch(lnk_args);
+            while (it.hasNext()) {
+                const auto m = it.next();
+                args << (m.captured(1).isEmpty() ? m.captured(2) : m.captured(1));
+            }
+            args += g.args;
+            g.path = exe;
+            g.args = args;
+            if (!lnk_dir.isEmpty()) {
+                g.workdir = lnk_dir;
+            }
+            if (g.process.isEmpty()) {
+                g.process = QFileInfo(exe).fileName();
+            }
+            save_kind = vice ? int(Saves::Kind::Vice) : int(Saves::Kind::RetroArch);
         }
     }
     const QString folder = Win::GameFolder(g);
@@ -240,13 +272,14 @@ void KioskWidget::LaunchPc(Game g) {
         }
     }
     run = std::make_unique<Running>();
-    run->game = g;
+    run->game = original;
     run->start_ms = NowMs();
     run->root_pid = pid;
     run->process = g.process;
     run->folder = folder;
     run->seen = !already.isEmpty();
     run->limit_minutes = g.session_minutes >= 0 ? g.session_minutes : cfg.s.session_minutes;
+    run->save_kind = save_kind;
     state = State::Pc;
     cover_title = QStringLiteral("Startar %1 …").arg(g.name);
     cover_sub = QStringLiteral("Spelet visas strax.");
@@ -349,6 +382,25 @@ void KioskWidget::CloseRunning(const QString& reason) {
 }
 
 void KioskWidget::Finish(const QString& reason) {
+    if (pending_load && reason == QStringLiteral("ladda")) { // lägg tillbaka sparningen och starta om
+        auto pl = std::move(pending_load);
+        if (run) {
+            cfg.LogSession(run->game, run->start_ms, NowMs(), reason);
+            run.reset();
+        }
+        QString err;
+        const bool ok = Saves::Restore(pl->entry, pl->game.IsSwitch() ? host.nand_dir() : QString{}, &err);
+        state = State::Menu;
+        setVisible(true);
+        if (!ok) {
+            BringFront();
+            Flash(err, QColor(0xff, 0x6b, 0x6b));
+            return;
+        }
+        pl->game.IsSwitch() ? LaunchSwitch(pl->game) : LaunchPc(pl->game);
+        return;
+    }
+    pending_load.reset();
     const bool was_running = bool(run);
     if (run) {
         cfg.LogSession(run->game, run->start_ms, NowMs(), reason);
@@ -637,7 +689,9 @@ void KioskWidget::Activate(const QString& id) {
         state = State::Menu;
         host.quit();
     } else if (id == QStringLiteral("confirm:cancel")) {
-        state = confirm_action == QStringLiteral("close") ? State::Paused : State::Menu;
+        state = confirm_action == QStringLiteral("close")  ? State::Paused
+                : confirm_action == QStringLiteral("load") ? State::SaveList
+                                                           : State::Menu;
         update();
     } else if (id == QStringLiteral("resume")) {
         Resume();
@@ -649,6 +703,18 @@ void KioskWidget::Activate(const QString& id) {
                   : Finish(QStringLiteral("stängd i kiosken"));
     } else if (id == QStringLiteral("emu")) {
         OpenEmuMenus();
+    } else if (id == QStringLiteral("save")) {
+        SaveNow();
+    } else if (id == QStringLiteral("load")) {
+        OpenLoadList();
+    } else if (id.startsWith(QStringLiteral("entry:"))) {
+        list_focus = id.mid(6).toInt();
+        AskConfirm(QStringLiteral("load"));
+    } else if (id == QStringLiteral("confirm:load")) {
+        LoadChosen();
+    } else if (id == QStringLiteral("list:back")) {
+        state = State::Paused;
+        update();
     } else if (id.startsWith(QStringLiteral("pin:"))) {
         PinPress(id.mid(4));
     }
@@ -666,7 +732,7 @@ void KioskWidget::Flash(const QString& text, const QColor& color) {
 void KioskWidget::PollPad() {
     const bool active = state == State::Menu || state == State::Paused || state == State::Pin ||
                         state == State::Confirm || state == State::EmuMenus ||
-                        state == State::Dialog;
+                        state == State::Dialog || state == State::SaveList;
     const bool pointer = pointer_override || (cfg.s.pad_pointer && state == State::Menu);
     const QStringList ev = pad.Poll(active, pointer);
     if (!ev.isEmpty()) {
@@ -742,15 +808,14 @@ void KioskWidget::HandleEvents(const QStringList& ev) {
         }
         break;
     case State::Paused: {
-        const int n = run && run->is_switch ? 3 : 2;
-        if (has("left")) {
+        const QStringList ids = PauseIds();
+        const int n = int(ids.size());
+        if (has("left") || has("up")) {
             pause_focus = (pause_focus + n - 1) % n;
-        } else if (has("right")) {
+        } else if (has("right") || has("down")) {
             pause_focus = (pause_focus + 1) % n;
         } else if (has("a")) {
-            static const QStringList ids = {QStringLiteral("resume"), QStringLiteral("close"),
-                                            QStringLiteral("emu")};
-            Activate(ids[pause_focus]);
+            Activate(ids[std::min(pause_focus, n - 1)]);
             return;
         } else if (has("b")) {
             Resume();
@@ -761,6 +826,21 @@ void KioskWidget::HandleEvents(const QStringList& ev) {
         } else if ((has("x") || has("menu")) && run && run->is_switch) {
             OpenEmuMenus();
             return;
+        }
+        update();
+        break;
+    }
+    case State::SaveList: {
+        const int n = int(load_entries.size());
+        if (has("up") && n) {
+            list_focus = (list_focus + n - 1) % n;
+        } else if (has("down") && n) {
+            list_focus = (list_focus + 1) % n;
+        } else if (has("a") && n) {
+            AskConfirm(QStringLiteral("load"));
+            return;
+        } else if (has("b")) {
+            state = State::Paused;
         }
         update();
         break;
@@ -1599,8 +1679,8 @@ void KioskWidget::DrawPause(QPainter& p) {
     const Theme& t = cfg.s.theme;
     p.fillRect(rect(), QColor(0, 0, 0, 160));
     const bool sw = run && run->is_switch;
-    const int bw = std::min(width() - 40, sw ? 980 : 760);
-    const int bh = sw ? 300 : 250;
+    const int bw = std::min(width() - 40, 1180);
+    const int bh = sw ? 350 : 320;
     const QRect box(width() / 2 - bw / 2, height() / 2 - bh / 2, bw, bh);
     p.fillRect(box, t.header);
     p.setPen(QPen(t.accent, 3));
@@ -1619,23 +1699,25 @@ void KioskWidget::DrawPause(QPainter& p) {
                QStringLiteral("Spelat %1 min hittills. Bara ett spel i taget – fortsätt spela, "
                               "eller stäng spelet för att välja ett annat.")
                    .arg(int(mins)));
-    QStringList labels = {QStringLiteral("▶  Fortsätt spela   (A)"),
-                          QStringLiteral("✖  Stäng spelet   (Y)")};
-    QStringList ids = {QStringLiteral("resume"), QStringLiteral("close")};
-    if (sw) {
-        labels << QStringLiteral("⚙  Witch   (X / ☰)");
-        ids << QStringLiteral("emu");
+    const QStringList ids = PauseIds();
+    QStringList labels;
+    for (const auto& id : ids) {
+        labels << (id == QStringLiteral("resume") ? QStringLiteral("▶  Fortsätt   (A)")
+                   : id == QStringLiteral("save") ? QStringLiteral("💾  Spara")
+                   : id == QStringLiteral("load") ? QStringLiteral("📂  Ladda")
+                   : id == QStringLiteral("close") ? QStringLiteral("✖  Stäng   (Y)")
+                                                   : QStringLiteral("⚙  Witch   (X)"));
     }
-    p.setFont(Font(17, true));
+    p.setFont(Font(16, true));
     const int n = int(labels.size());
-    const int gap = 14;
-    const int each = std::min(290, (box.width() - 60 - gap * (n - 1)) / n);
+    const int gap = 12;
+    const int each = std::min(230, (box.width() - 40 - gap * (n - 1)) / n);
     const int total = each * n + gap * (n - 1);
     int x = box.center().x() - total / 2;
     const int y = box.y() + 140;
     for (int i = 0; i < n; ++i) {
         const QRect r(x, y, each, 54);
-        DrawButton(p, r, labels[i], ids[i], i == pause_focus, i == 1);
+        DrawButton(p, r, labels[i], ids[i], i == pause_focus, ids[i] == QStringLiteral("close"));
         if (i == pause_focus) {
             p.setPen(QPen(t.tile_text, 2));
             p.setBrush(Qt::NoBrush);
@@ -1643,13 +1725,192 @@ void KioskWidget::DrawPause(QPainter& p) {
         }
         x += each + gap;
     }
-    if (sw) {
-        p.setPen(t.muted);
-        p.setFont(Font(13));
-        p.drawText(QRect(box.x() + 20, y + 70, box.width() - 40, 40), Qt::AlignCenter,
-                   QStringLiteral("Witch: emulatorns menyer och inställningar. Spaken styr pekaren, "
-                                  "A klickar. Xbox-knappen = tillbaka till spelet."));
+    const int kind = run ? run->save_kind : 0;
+    p.setPen(t.muted);
+    p.setFont(Font(13));
+    const QString help =
+        kind == int(Saves::Kind::Vice) || kind == int(Saves::Kind::RetroArch)
+            ? QStringLiteral("Spara: sparar exakt där du är just nu. Ladda: hoppar tillbaka dit.")
+        : kind == int(Saves::Kind::Files)
+            ? QStringLiteral("Spara: gör en kopia av spelets senaste sparning (spara först i spelet). "
+                             "Ladda: startar om spelet från en kopia.")
+            : QStringLiteral("Spara och Ladda: ange spelets sparmapp under ⚙ Inställningar → Spel → "
+                             "Redigera.");
+    p.drawText(QRect(box.x() + 20, y + 66, box.width() - 40, 44), Qt::AlignCenter | Qt::TextWordWrap,
+               sw ? help + QStringLiteral("\nWitch: emulatorns menyer. Xbox-knappen = tillbaka till spelet.")
+                  : help);
+    if (!message.isEmpty()) { // t.ex. ”Sparat 18:40”
+        p.setPen(message_color);
+        p.setFont(Font(15, true));
+        p.drawText(QRect(box.x() + 20, box.bottom() - 54, box.width() - 40, 40),
+                   Qt::AlignCenter | Qt::TextWordWrap, message);
     }
+}
+
+QStringList KioskWidget::PauseIds() const {
+    QStringList ids = {QStringLiteral("resume"), QStringLiteral("save"), QStringLiteral("load"),
+                       QStringLiteral("close")};
+    if (run && run->is_switch) {
+        ids << QStringLiteral("emu");
+    }
+    return ids;
+}
+
+QString KioskWidget::SavesRoot() const {
+    const QString base = cfg.folder.isEmpty() ? QCoreApplication::applicationDirPath() : cfg.folder;
+    return Saves::Root(base, run ? run->game.name : QString{});
+}
+
+void KioskWidget::SaveNow() {
+    if (!run) {
+        return;
+    }
+    QString err;
+    const QString root = SavesRoot();
+    const QString when = QTime::currentTime().toString(QStringLiteral("HH:mm"));
+    switch (Saves::Kind(run->save_kind)) {
+    case Saves::Kind::Vice:
+        if (Saves::ViceSave(QDir(root).filePath(QDateTime::currentDateTime().toString(
+                                QStringLiteral("yyyy-MM-dd_HH-mm-ss")) +
+                                                QStringLiteral(".vsf")),
+                            &err)) {
+            Flash(QStringLiteral("Sparat %1 – exakt där du är.").arg(when));
+        }
+        break;
+    case Saves::Kind::RetroArch:
+        if (Saves::RetroArchCommand(QStringLiteral("SAVE_STATE"), &err)) {
+            Flash(QStringLiteral("Sparat %1 – exakt där du är.").arg(when));
+        }
+        break;
+    case Saves::Kind::Files:
+        if (run->is_switch) {
+            const QStringList dirs = host.switch_save_dirs();
+            if (dirs.isEmpty()) {
+                err = QStringLiteral("Spelet har inte sparat något än. Spara i spelet först.");
+            } else if (!Saves::Backup(root, host.nand_dir(), dirs, QString{}, &err).isEmpty()) {
+                Flash(QStringLiteral("Kopia sparad %1.").arg(when));
+            }
+        } else if (!Saves::Backup(root, run->game.savedir, {QStringLiteral(".")}, QString{}, &err)
+                        .isEmpty()) {
+            Flash(QStringLiteral("Kopia sparad %1.").arg(when));
+        }
+        break;
+    case Saves::Kind::None:
+        err = QStringLiteral("Kiosken vet inte var spelet sparar. Ange sparmappen under ⚙ Inställningar "
+                             "→ Spel → Redigera.");
+        break;
+    }
+    if (!err.isEmpty()) {
+        Flash(err, QColor(0xff, 0x6b, 0x6b));
+    }
+    update();
+}
+
+void KioskWidget::OpenLoadList() {
+    if (!run) {
+        return;
+    }
+    load_entries.clear();
+    if (run->save_kind == int(Saves::Kind::RetroArch)) {
+        load_entries.emplace_back(QStringLiteral("retroarch"), QStringLiteral("Senaste sparningen"));
+    } else if (run->save_kind == int(Saves::Kind::None)) {
+        Flash(QStringLiteral("Kiosken vet inte var spelet sparar. Ange sparmappen under ⚙ Inställningar "
+                             "→ Spel → Redigera."),
+              QColor(0xff, 0x6b, 0x6b));
+        return;
+    } else {
+        for (const auto& e : Saves::List(SavesRoot())) {
+            QString text = e.when.toString(QStringLiteral("yyyy-MM-dd   HH:mm"));
+            if (!e.note.isEmpty()) {
+                text += QStringLiteral("   (") + e.note + QLatin1Char(')');
+            }
+            load_entries.emplace_back(e.path, text);
+        }
+    }
+    if (load_entries.empty()) {
+        Flash(QStringLiteral("Inga sparningar än. Välj 💾 Spara först."), QColor(0xff, 0xcc, 0x33));
+        return;
+    }
+    list_focus = 0;
+    state = State::SaveList;
+    update();
+}
+
+void KioskWidget::LoadChosen() {
+    if (!run || list_focus < 0 || list_focus >= int(load_entries.size())) {
+        state = State::Paused;
+        update();
+        return;
+    }
+    const QString entry = load_entries[size_t(list_focus)].first;
+    QString err;
+    switch (Saves::Kind(run->save_kind)) {
+    case Saves::Kind::Vice:
+        state = State::Paused;
+        if (Saves::ViceLoad(entry, &err)) {
+            Resume();
+            return;
+        }
+        break;
+    case Saves::Kind::RetroArch:
+        state = State::Paused;
+        if (Saves::RetroArchCommand(QStringLiteral("LOAD_STATE"), &err)) {
+            Resume();
+            return;
+        }
+        break;
+    case Saves::Kind::Files: {
+        // först en kopia av läget just nu, så att inget går förlorat
+        if (run->is_switch) {
+            const QStringList dirs = host.switch_save_dirs();
+            if (!dirs.isEmpty()) {
+                Saves::Backup(SavesRoot(), host.nand_dir(), dirs, QStringLiteral("före laddning"), &err);
+            }
+        } else {
+            Saves::Backup(SavesRoot(), run->game.savedir, {QStringLiteral(".")},
+                          QStringLiteral("före laddning"), &err);
+        }
+        err.clear();
+        pending_load = std::make_unique<PendingLoad>();
+        pending_load->game = run->game;
+        pending_load->entry = entry;
+        state = State::Paused;
+        cover_title = QStringLiteral("Laddar sparningen …");
+        CloseRunning(QStringLiteral("ladda")); // Finish lägger tillbaka filerna och startar spelet
+        return;
+    }
+    case Saves::Kind::None:
+        break;
+    }
+    state = State::Paused;
+    if (!err.isEmpty()) {
+        Flash(err, QColor(0xff, 0x6b, 0x6b));
+    }
+    update();
+}
+
+void KioskWidget::DrawSaveList(QPainter& p) {
+    const Theme& t = cfg.s.theme;
+    p.fillRect(rect(), QColor(0, 0, 0, 170));
+    const int rows = std::min(8, int(load_entries.size()));
+    const QRect box(width() / 2 - 330, height() / 2 - (130 + rows * 58) / 2, 660, 130 + rows * 58);
+    p.fillRect(box, t.header);
+    p.setPen(QPen(t.accent, 3));
+    p.drawRect(box.adjusted(1, 1, -2, -2));
+    p.setPen(t.tile_text);
+    p.setFont(Font(22, true));
+    p.drawText(QRect(box.x(), box.y() + 14, box.width(), 36), Qt::AlignCenter,
+               QStringLiteral("📂  Välj sparning – %1").arg(run ? run->game.name : QString{}));
+    const int first = std::clamp(list_focus - rows + 1, 0, std::max(0, int(load_entries.size()) - rows));
+    p.setFont(Font(16, true));
+    for (int k = 0; k < rows; ++k) {
+        const int i = first + k;
+        const QRect r(box.x() + 30, box.y() + 60 + k * 58, box.width() - 60, 50);
+        DrawButton(p, r, load_entries[size_t(i)].second, QStringLiteral("entry:%1").arg(i), i == list_focus);
+    }
+    p.setFont(Font(14, true));
+    DrawButton(p, QRect(box.center().x() - 90, box.bottom() - 58, 180, 44), QStringLiteral("Tillbaka   (B)"),
+               QStringLiteral("list:back"), false);
 }
 
 void KioskWidget::DrawPin(QPainter& p) {
@@ -1699,20 +1960,30 @@ void KioskWidget::DrawConfirm(QPainter& p) {
     p.setFont(Font(24, true));
     const bool closing_game = confirm_action == QStringLiteral("close");
     const QString name = run ? run->game.name : QString{};
+    const bool loading = confirm_action == QStringLiteral("load");
     p.drawText(QRect(box.x() + 10, box.y() + 22, box.width() - 20, 40), Qt::AlignCenter,
                closing_game ? QStringLiteral("Vill du stänga %1?").arg(name)
+               : loading    ? QStringLiteral("Ladda den här sparningen?")
                             : QStringLiteral("Vill du avsluta kiosken?"));
-    if (closing_game) {
+    if (closing_game || loading) {
+        const bool restart = loading && run && run->save_kind == int(Saves::Kind::Files);
         p.setPen(t.muted);
         p.setFont(Font(14));
-        p.drawText(QRect(box.x() + 10, box.y() + 66, box.width() - 20, 30), Qt::AlignCenter,
-                   QStringLiteral("Det som inte är sparat i spelet kan försvinna."));
+        p.drawText(QRect(box.x() + 10, box.y() + 62, box.width() - 20, 50),
+                   Qt::AlignCenter | Qt::TextWordWrap,
+                   closing_game ? QStringLiteral("Det som inte är sparat i spelet kan försvinna.")
+                   : restart    ? QStringLiteral("Spelet startas om från sparningen. Det du gjort sedan "
+                                                 "dess sparas först som en egen kopia.")
+                                : QStringLiteral("Spelet hoppar tillbaka till det sparade läget."));
     }
     p.setFont(Font(17, true));
     const QRect quit_r(box.x() + 40, box.y() + 120, 210, 54);
     const QRect cancel_r(box.right() - 250, box.y() + 120, 210, 54);
-    DrawButton(p, quit_r, closing_game ? QStringLiteral("✖  Stäng spelet") : QStringLiteral("⏻  Avsluta"),
-               QStringLiteral("confirm:") + confirm_action, confirm_focus == 0, true);
+    DrawButton(p, quit_r,
+               closing_game ? QStringLiteral("✖  Stäng spelet")
+               : loading    ? QStringLiteral("📂  Ladda")
+                            : QStringLiteral("⏻  Avsluta"),
+               QStringLiteral("confirm:") + confirm_action, confirm_focus == 0, !loading);
     DrawButton(p, cancel_r, QStringLiteral("Avbryt   (B)"), QStringLiteral("confirm:cancel"),
                confirm_focus == 1);
     p.setPen(QPen(t.tile_text, 2));
@@ -1738,7 +2009,10 @@ void KioskWidget::paintEvent(QPaintEvent*) {
     DrawHeader(p, l);
     DrawGrid(p, l);
     DrawFooter(p, l);
-    if (state == State::Paused) {
+    if (state == State::SaveList) {
+        buttons.clear();
+        DrawSaveList(p);
+    } else if (state == State::Paused) {
         buttons.clear(); // bara pausrutans knappar går att klicka
         DrawPause(p);
     } else if (state == State::Pin) {

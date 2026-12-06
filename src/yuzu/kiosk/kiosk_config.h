@@ -27,6 +27,7 @@ struct Game {
     QString system;
     QString color;     // egen rutfärg
     QString genre, year, developer, description;
+    QString savedir; // PC-spel: mappen där spelet sparar (för sparkopior)
     double session_minutes = -1; // -1 = använd den vanliga inställningen
 
     bool IsSwitch() const;

@@ -35,6 +35,7 @@
 #include <QVBoxLayout>
 
 #include "yuzu/kiosk/kiosk_config.h"
+#include "yuzu/kiosk/kiosk_saves.h"
 
 namespace Kiosk {
 
@@ -376,7 +377,7 @@ GameDialog::GameDialog(const QJsonObject& game_, const QJsonObject& settings_, Q
         const char* key;
         const char* label;
         const char* help;
-        int browse; // 0 = ingen, 1 = spelfil, 2 = bild
+        int browse; // 0 = ingen, 1 = spelfil, 2 = bild, 3 = mapp
     };
     const Row rows[] = {
         {"name", "Namn *", "Det som visas på rutan.", 0},
@@ -386,6 +387,8 @@ GameDialog::GameDialog(const QJsonObject& game_, const QJsonObject& settings_, Q
         {"args", "Startparametrar", "Valfritt, t.ex. -fullscreen", 0},
         {"image", "Omslagsbild", "", 2},
         {"fanart", "Fanart", "Stor bakgrundsbild som visas när spelet är markerat.", 2},
+        {"savedir", "Sparmapp (PC-spel)",
+         "Där spelet sparar, så att kiosken kan göra sparkopior. Behövs inte för Switch- och retrospel.", 3},
         {"session_minutes", "Tidsgräns (min)", "Tomt = vanliga inställningen. 0 = obegränsat.", 0},
         {"genre", "Genre", "", 0},
         {"year", "År", "", 0},
@@ -412,7 +415,28 @@ GameDialog::GameDialog(const QJsonObject& game_, const QJsonObject& settings_, Q
         edits[key] = edit;
         auto* row = new QHBoxLayout;
         row->addWidget(edit, 1);
-        if (r.browse) {
+        if (r.browse == 3) {
+            auto* b = new QPushButton(QStringLiteral("Bläddra…"));
+            connect(b, &QPushButton::clicked, this, [this, edit] {
+                const QString d = QFileDialog::getExistingDirectory(this, QStringLiteral("Välj sparmappen"),
+                                                                    edit->text());
+                if (!d.isEmpty()) {
+                    edit->setText(QDir::toNativeSeparators(d));
+                }
+            });
+            auto* guess = new QPushButton(QStringLiteral("🔍 Hitta"));
+            connect(guess, &QPushButton::clicked, this, [this, edit] {
+                const QString d = Saves::GuessPcSaveDir(edits[QStringLiteral("name")]->text());
+                if (d.isEmpty()) {
+                    status->setText(QStringLiteral("Hittade ingen sparmapp. Välj den med Bläddra."));
+                } else {
+                    edit->setText(d);
+                    status->setText(QStringLiteral("Kontrollera att mappen stämmer: %1").arg(d));
+                }
+            });
+            row->addWidget(b);
+            row->addWidget(guess);
+        } else if (r.browse) {
             auto* b = new QPushButton(QStringLiteral("Bläddra…"));
             const bool is_image = r.browse == 2;
             connect(b, &QPushButton::clicked, this, [this, edit, is_image, key] {
@@ -563,7 +587,7 @@ void GameDialog::Save() {
         }
         g.insert(QStringLiteral("session_minutes"), m);
     }
-    for (const char* k : {"image", "fanart", "genre", "year", "developer"}) {
+    for (const char* k : {"image", "fanart", "genre", "year", "developer", "savedir"}) {
         const QString key = QLatin1String(k);
         const QString val = edits[key]->text().trimmed();
         val.isEmpty() ? (void)g.remove(key) : (void)g.insert(key, val);
