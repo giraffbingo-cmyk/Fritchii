@@ -66,6 +66,7 @@ private:
         EmuMenus, // Witchs egna menyer visas (Switch-spel)
         Stopping, // spelet stängs
         Pin,      // PIN-kod för att avsluta
+        Confirm,  // ”Vill du avsluta kiosken?”
     };
 
     struct Running {
@@ -101,6 +102,8 @@ private:
     void OpenEmuMenus();
     void LeaveEmuMenus();
     void AskPin();
+    void AskExit();
+    void DrawConfirm(QPainter& p);
     void PinPress(const QString& key);
     void Activate(const QString& id);
     void Flash(const QString& text, const QColor& color = {});
@@ -146,6 +149,7 @@ private:
     int scroll_y = 0;
     int pin_focus = 0;
     int pause_focus = 0;
+    int confirm_focus = 1; // Avbryt är förvalt
     QString pin_text;
     QString pin_error;
     QString cover_title, cover_sub;

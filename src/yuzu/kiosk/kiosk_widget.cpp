@@ -387,6 +387,16 @@ void KioskWidget::BringFront() {
 
 // ------------------------------------------------------------------ PIN
 
+void KioskWidget::AskExit() {
+    if (cfg.s.exit_requires_pin) {
+        AskPin();
+        return;
+    }
+    state = State::Confirm; // fråga alltid först: ett knapptryck ska aldrig stänga kiosken
+    confirm_focus = 1;
+    update();
+}
+
 void KioskWidget::AskPin() {
     pin_return = state;
     state = State::Pin;
@@ -420,11 +430,13 @@ void KioskWidget::PinPress(const QString& key) {
 
 void KioskWidget::Activate(const QString& id) {
     if (id == QStringLiteral("exit")) {
-        if (cfg.s.exit_requires_pin) {
-            AskPin();
-        } else {
-            host.quit();
-        }
+        AskExit();
+    } else if (id == QStringLiteral("confirm:quit")) {
+        state = State::Menu;
+        host.quit();
+    } else if (id == QStringLiteral("confirm:cancel")) {
+        state = State::Menu;
+        update();
     } else if (id == QStringLiteral("resume")) {
         Resume();
     } else if (id == QStringLiteral("close")) {
@@ -447,7 +459,7 @@ void KioskWidget::Flash(const QString& text, const QColor& color) {
 
 void KioskWidget::PollPad() {
     const bool active = state == State::Menu || state == State::Paused || state == State::Pin ||
-                        state == State::EmuMenus;
+                        state == State::Confirm || state == State::EmuMenus;
     const bool pointer = pointer_override || (cfg.s.pad_pointer && state == State::Menu);
     const QStringList ev = pad.Poll(active, pointer);
     if (!ev.isEmpty()) {
@@ -500,7 +512,7 @@ void KioskWidget::HandleEvents(const QStringList& ev) {
                 ChangeColumns(e == QStringLiteral("rb") ? 1 : -1);
                 return;
             } else if (e == QStringLiteral("view") && cfg.s.exit_button) {
-                Activate(QStringLiteral("exit"));
+                AskExit();
                 return;
             }
         }
@@ -529,6 +541,19 @@ void KioskWidget::HandleEvents(const QStringList& ev) {
         update();
         break;
     }
+    case State::Confirm:
+        if (has("left") || has("right")) {
+            confirm_focus = 1 - confirm_focus;
+        } else if (has("a")) {
+            Activate(confirm_focus == 0 ? QStringLiteral("confirm:quit")
+                                        : QStringLiteral("confirm:cancel"));
+            return;
+        } else if (has("b") || has("view")) {
+            Activate(QStringLiteral("confirm:cancel"));
+            return;
+        }
+        update();
+        break;
     case State::Pin: {
         // tangentbordet: 4 rader × 3 och sist OK / Avbryt
         int row = pin_focus < 12 ? pin_focus / 3 : 4;
@@ -585,6 +610,17 @@ void KioskWidget::keyPressEvent(QKeyEvent* event) {
     case State::Paused:
         if (k == Qt::Key_Return || k == Qt::Key_Enter || k == Qt::Key_Space || k == Qt::Key_Escape) {
             Resume();
+        }
+        break;
+    case State::Confirm:
+        if (k == Qt::Key_Left || k == Qt::Key_Right) {
+            confirm_focus = 1 - confirm_focus;
+            update();
+        } else if (k == Qt::Key_Return || k == Qt::Key_Enter || k == Qt::Key_Space) {
+            Activate(confirm_focus == 0 ? QStringLiteral("confirm:quit")
+                                        : QStringLiteral("confirm:cancel"));
+        } else if (k == Qt::Key_Escape) {
+            Activate(QStringLiteral("confirm:cancel"));
         }
         break;
     case State::Pin:
@@ -1038,6 +1074,29 @@ void KioskWidget::DrawPin(QPainter& p) {
                QStringLiteral("pin:cancel"), pin_focus == 13);
 }
 
+void KioskWidget::DrawConfirm(QPainter& p) {
+    const Theme& t = cfg.s.theme;
+    p.fillRect(rect(), QColor(0, 0, 0, 160));
+    const QRect box(width() / 2 - 260, height() / 2 - 110, 520, 220);
+    p.fillRect(box, t.header);
+    p.setPen(QPen(t.accent, 3));
+    p.drawRect(box.adjusted(1, 1, -2, -2));
+    p.setPen(t.tile_text);
+    p.setFont(Font(24, true));
+    p.drawText(QRect(box.x(), box.y() + 28, box.width(), 40), Qt::AlignCenter,
+               QStringLiteral("Vill du avsluta kiosken?"));
+    p.setFont(Font(17, true));
+    const QRect quit_r(box.x() + 40, box.y() + 120, 210, 54);
+    const QRect cancel_r(box.right() - 250, box.y() + 120, 210, 54);
+    DrawButton(p, quit_r, QStringLiteral("⏻  Avsluta"), QStringLiteral("confirm:quit"),
+               confirm_focus == 0, true);
+    DrawButton(p, cancel_r, QStringLiteral("Avbryt   (B)"), QStringLiteral("confirm:cancel"),
+               confirm_focus == 1);
+    p.setPen(QPen(t.tile_text, 2));
+    p.setBrush(Qt::NoBrush);
+    p.drawRect((confirm_focus == 0 ? quit_r : cancel_r).adjusted(-4, -4, 3, 3));
+}
+
 void KioskWidget::paintEvent(QPaintEvent*) {
     QPainter p(this);
     p.setRenderHint(QPainter::Antialiasing);
@@ -1058,6 +1117,9 @@ void KioskWidget::paintEvent(QPaintEvent*) {
     } else if (state == State::Pin) {
         buttons.clear();
         DrawPin(p);
+    } else if (state == State::Confirm) {
+        buttons.clear();
+        DrawConfirm(p);
     }
 }
 
