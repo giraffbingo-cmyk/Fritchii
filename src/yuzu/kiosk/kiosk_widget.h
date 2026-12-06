@@ -67,6 +67,7 @@ private:
         Stopping, // spelet stängs
         Pin,      // PIN-kod för att avsluta
         Confirm,  // ”Vill du avsluta kiosken?”
+        Dialog,   // inställningar eller spel öppet
     };
 
     struct Running {
@@ -101,7 +102,13 @@ private:
     void CloseRunning(const QString& reason);
     void OpenEmuMenus();
     void LeaveEmuMenus();
-    void AskPin();
+    void AskPin(const QString& action);
+    void RunAction(const QString& action);
+    void OpenSettings();
+    void OpenAddGame();
+    void OpenWitchMenus();
+    void ApplySettings();
+    void SortGames();
     void AskExit();
     void DrawConfirm(QPainter& p);
     void PinPress(const QString& key);
@@ -135,6 +142,13 @@ private:
     void DrawCover(QPainter& p);
     void DrawPause(QPainter& p);
     void DrawPin(QPainter& p);
+    void DrawCarousel(QPainter& p, const Layout& l);
+    void DrawList(QPainter& p, const Layout& l);
+    void DrawDetails(QPainter& p, const QRect& r);
+    std::vector<std::pair<int, QRect>> CarouselRects(const Layout& l) const;
+    QRect ListArea(const Layout& l) const;
+    QRect ListRow(const Layout& l, int index) const;
+    QString PlatformOf(const Game& g) const;
     QRect DrawButton(QPainter& p, const QRect& r, const QString& text, const QString& id,
                      bool primary, bool danger = false);
 
@@ -151,6 +165,9 @@ private:
     int pause_focus = 0;
     int confirm_focus = 1; // Avbryt är förvalt
     QString pin_text;
+    QString pin_action;
+    int header_focus = -1; // ⧉ på kontrollen: knapparna i rubrikraden
+    QStringList header_ids;
     QString pin_error;
     QString cover_title, cover_sub;
     QString message;

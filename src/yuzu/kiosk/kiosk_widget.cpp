@@ -8,6 +8,7 @@
 
 #include <QDateTime>
 #include <QFileInfo>
+#include <QJsonArray>
 #include <QJsonObject>
 #include <QKeyEvent>
 #include <QLinearGradient>
@@ -18,6 +19,7 @@
 #include <QTime>
 #include <QWheelEvent>
 
+#include "yuzu/kiosk/kiosk_dialogs.h"
 #include "yuzu/kiosk/kiosk_win.h"
 
 namespace Kiosk {
@@ -32,6 +34,37 @@ const QStringList kPinKeys = {QStringLiteral("1"), QStringLiteral("2"), QStringL
 
 qint64 NowMs() {
     return QDateTime::currentMSecsSinceEpoch();
+}
+
+QString FmtMin(double m) {
+    if (m <= 0) {
+        return QStringLiteral("–");
+    }
+    if (m < 1) {
+        return QStringLiteral("< 1 min");
+    }
+    const int total = int(std::lround(m));
+    if (total < 60) {
+        return QStringLiteral("%1 min").arg(total);
+    }
+    const int h = total / 60, mm = total % 60;
+    return mm ? QStringLiteral("%1 h %2 min").arg(h).arg(mm) : QStringLiteral("%1 h").arg(h);
+}
+
+QString FmtLast(const QString& last) {
+    if (last.isEmpty()) {
+        return QStringLiteral("Aldrig");
+    }
+    const QDateTime d = QDateTime::fromString(last.left(16), QStringLiteral("yyyy-MM-dd HH:mm"));
+    if (!d.isValid()) {
+        return last.left(10);
+    }
+    const qint64 days = d.date().daysTo(QDate::currentDate());
+    const QString hm = d.toString(QStringLiteral("HH:mm"));
+    return days == 0   ? QStringLiteral("Idag %1").arg(hm)
+           : days == 1 ? QStringLiteral("Igår %1").arg(hm)
+           : days < 7  ? QStringLiteral("%1 dagar sedan").arg(days)
+                       : last.left(10);
 }
 
 QRect Fit(const QSize& img, const QRect& box, bool cover) {
@@ -88,7 +121,41 @@ void KioskWidget::LoadConfig() {
         cfg.Load(p);
     }
     stats = cfg.ReadStats();
+    SortGames();
     selected = std::clamp(selected, 0, std::max(0, int(cfg.games.size()) - 1));
+}
+
+void KioskWidget::SortGames() {
+    const QString how = cfg.s.sort_order;
+    auto st = [this](const Game& g) {
+        const auto it = stats.find(g.name);
+        return it == stats.end() ? Stats{} : it->second;
+    };
+    if (how == QStringLiteral("Namn")) {
+        std::stable_sort(cfg.games.begin(), cfg.games.end(), [](const Game& a, const Game& b) {
+            return QString::localeAwareCompare(a.name, b.name) < 0;
+        });
+    } else if (how == QStringLiteral("Mest spelad")) {
+        std::stable_sort(cfg.games.begin(), cfg.games.end(),
+                         [&st](const Game& a, const Game& b) { return st(a).minutes > st(b).minutes; });
+    } else if (how == QStringLiteral("Senast spelad")) {
+        std::stable_sort(cfg.games.begin(), cfg.games.end(),
+                         [&st](const Game& a, const Game& b) { return st(a).last > st(b).last; });
+    }
+}
+
+void KioskWidget::ApplySettings() {
+    pad.deadzone = cfg.s.deadzone;
+    pad.speed = cfg.s.cursor_speed;
+    if (cfg.s.pad_enabled && !pad_timer.isActive()) {
+        pad_timer.start(16);
+    } else if (!cfg.s.pad_enabled) {
+        pad_timer.stop();
+    }
+    images.clear();
+    Win::SetTopmost(WindowHandle(), cfg.s.always_on_top);
+    EnsureVisible();
+    update();
 }
 
 quintptr KioskWidget::WindowHandle() const {
@@ -291,6 +358,11 @@ void KioskWidget::OnExternalBoot() {
     if (run) {
         return;
     }
+    if (pointer_override) { // startat från Witch-menyerna
+        pad.Release();
+        pointer_override = false;
+        host.show_emu_menus(false);
+    }
     run = std::make_unique<Running>();
     run->game.name = QStringLiteral("Switch-spel");
     run->is_switch = true;
@@ -352,6 +424,13 @@ void KioskWidget::LeaveEmuMenus() {
     pad.Release();
     pointer_override = false;
     host.show_emu_menus(false);
+    if (!run) { // menyerna öppnades från kioskmenyn
+        state = State::Menu;
+        message.clear();
+        setFocus();
+        update();
+        return;
+    }
     state = State::Switch;
     host.resume_emu();
     Win::ParkCursor();
@@ -389,7 +468,7 @@ void KioskWidget::BringFront() {
 
 void KioskWidget::AskExit() {
     if (cfg.s.exit_requires_pin) {
-        AskPin();
+        AskPin(QStringLiteral("quit"));
         return;
     }
     state = State::Confirm; // fråga alltid först: ett knapptryck ska aldrig stänga kiosken
@@ -397,7 +476,9 @@ void KioskWidget::AskExit() {
     update();
 }
 
-void KioskWidget::AskPin() {
+void KioskWidget::AskPin(const QString& action) {
+    pin_action = action;
+    header_focus = -1;
     pin_return = state;
     state = State::Pin;
     pin_text.clear();
@@ -412,7 +493,8 @@ void KioskWidget::PinPress(const QString& key) {
     } else if (key == QStringLiteral("ok")) {
         if (pin_text == cfg.s.admin_pin) {
             state = State::Menu;
-            host.quit();
+            pin_text.clear();
+            RunAction(pin_action);
             return;
         }
         pin_error = QStringLiteral("Fel PIN-kod");
@@ -428,9 +510,97 @@ void KioskWidget::PinPress(const QString& key) {
     update();
 }
 
+void KioskWidget::RunAction(const QString& action) {
+    if (action == QStringLiteral("quit")) {
+        host.quit();
+    } else if (action == QStringLiteral("settings")) {
+        OpenSettings();
+    } else if (action == QStringLiteral("add")) {
+        OpenAddGame();
+    } else if (action == QStringLiteral("witch")) {
+        OpenWitchMenus();
+    }
+    update();
+}
+
+void KioskWidget::OpenSettings() {
+    if (run) {
+        return;
+    }
+    state = State::Dialog;
+    header_focus = -1;
+    pointer_override = true; // kontrollen styr muspekaren i fönstret
+    UpdateCursor(false);
+    SettingsDialog d(cfg, window());
+    const int result = d.exec();
+    pad.Release();
+    pointer_override = false;
+    state = State::Menu;
+    if (d.QuitRequested()) {
+        host.quit();
+        return;
+    }
+    if (result == QDialog::Accepted) {
+        LoadConfig();
+        ApplySettings();
+        Flash(QStringLiteral("Inställningarna är sparade."));
+    }
+    setFocus();
+    update();
+}
+
+void KioskWidget::OpenAddGame() {
+    if (run) {
+        return;
+    }
+    state = State::Dialog;
+    header_focus = -1;
+    pointer_override = true;
+    UpdateCursor(false);
+    GameDialog d(QJsonObject{}, cfg.raw.value(QStringLiteral("settings")).toObject(), window());
+    const int result = d.exec();
+    pad.Release();
+    pointer_override = false;
+    state = State::Menu;
+    if (result == QDialog::Accepted) {
+        QJsonArray arr = cfg.raw.value(QStringLiteral("games")).toArray();
+        arr.append(d.Result());
+        cfg.raw.insert(QStringLiteral("games"), arr);
+        cfg.Save();
+        const QString name = d.Result().value(QStringLiteral("name")).toString();
+        LoadConfig();
+        for (int i = 0; i < int(cfg.games.size()); ++i) {
+            if (cfg.games[size_t(i)].name == name) {
+                Select(i);
+            }
+        }
+        Flash(QStringLiteral("”%1” har lagts till.").arg(name));
+    }
+    setFocus();
+    update();
+}
+
+void KioskWidget::OpenWitchMenus() {
+    if (run) {
+        return;
+    }
+    state = State::EmuMenus;
+    header_focus = -1;
+    pointer_override = true;
+    UpdateCursor(false);
+    host.show_emu_menus(true);
+    Flash(QStringLiteral("Witch-menyerna visas högst upp. Xbox-knappen eller ☰ stänger dem."));
+}
+
 void KioskWidget::Activate(const QString& id) {
     if (id == QStringLiteral("exit")) {
         AskExit();
+    } else if (id == QStringLiteral("settings")) {
+        cfg.s.settings_requires_pin ? AskPin(id) : OpenSettings();
+    } else if (id == QStringLiteral("add")) {
+        cfg.s.add_requires_pin ? AskPin(id) : OpenAddGame();
+    } else if (id == QStringLiteral("witch")) {
+        cfg.s.settings_requires_pin ? AskPin(id) : OpenWitchMenus();
     } else if (id == QStringLiteral("confirm:quit")) {
         state = State::Menu;
         host.quit();
@@ -459,7 +629,8 @@ void KioskWidget::Flash(const QString& text, const QColor& color) {
 
 void KioskWidget::PollPad() {
     const bool active = state == State::Menu || state == State::Paused || state == State::Pin ||
-                        state == State::Confirm || state == State::EmuMenus;
+                        state == State::Confirm || state == State::EmuMenus ||
+                        state == State::Dialog;
     const bool pointer = pointer_override || (cfg.s.pad_pointer && state == State::Menu);
     const QStringList ev = pad.Poll(active, pointer);
     if (!ev.isEmpty()) {
@@ -491,6 +662,8 @@ void KioskWidget::HandleEvents(const QStringList& ev) {
         case State::EmuMenus:
             LeaveEmuMenus();
             break;
+        case State::Menu:
+            break;
         default:
             break;
         }
@@ -498,6 +671,27 @@ void KioskWidget::HandleEvents(const QStringList& ev) {
     }
     if (has("nav")) {
         UpdateCursor(true);
+    }
+    if (state == State::EmuMenus && !run && has("menu")) {
+        LeaveEmuMenus();
+        return;
+    }
+    if (state == State::Menu && header_focus >= 0) { // knapparna i rubrikraden
+        const int n = int(header_ids.size());
+        if (n == 0 || has("b") || has("view") || has("down")) {
+            header_focus = -1;
+        } else if (has("left")) {
+            header_focus = (header_focus + n - 1) % n;
+        } else if (has("right")) {
+            header_focus = (header_focus + 1) % n;
+        } else if (has("a")) {
+            const QString id = header_ids[std::min(header_focus, n - 1)];
+            header_focus = -1;
+            Activate(id);
+            return;
+        }
+        update();
+        return;
     }
     switch (state) {
     case State::Menu:
@@ -511,8 +705,9 @@ void KioskWidget::HandleEvents(const QStringList& ev) {
             } else if (e == QStringLiteral("lb") || e == QStringLiteral("rb")) {
                 ChangeColumns(e == QStringLiteral("rb") ? 1 : -1);
                 return;
-            } else if (e == QStringLiteral("view") && cfg.s.exit_button) {
-                AskExit();
+            } else if (e == QStringLiteral("view")) {
+                header_focus = header_ids.isEmpty() ? -1 : 0;
+                update();
                 return;
             }
         }
@@ -589,6 +784,11 @@ void KioskWidget::HandleEvents(const QStringList& ev) {
 void KioskWidget::keyPressEvent(QKeyEvent* event) {
     UpdateCursor(true);
     const int k = event->key();
+    if (k == Qt::Key_F12 && (event->modifiers() & Qt::ControlModifier) &&
+        (event->modifiers() & Qt::ShiftModifier) && state == State::Menu) {
+        Activate(QStringLiteral("settings"));
+        return;
+    }
     switch (state) {
     case State::Menu:
         if (k == Qt::Key_Left) {
@@ -655,6 +855,27 @@ void KioskWidget::mousePressEvent(QMouseEvent* event) {
     if (!l.grid.contains(pos)) {
         return;
     }
+    if (cfg.s.layout == QStringLiteral("Karusell")) {
+        for (const auto& [i, r] : CarouselRects(l)) {
+            if (r.contains(pos)) {
+                i == selected ? Launch(i) : Select(i);
+                return;
+            }
+        }
+        return;
+    }
+    if (cfg.s.layout == QStringLiteral("Lista")) {
+        if (!ListArea(l).contains(pos)) {
+            return;
+        }
+        for (int i = 0; i < int(cfg.games.size()); ++i) {
+            if (ListRow(l, i).contains(pos)) {
+                i == selected ? Launch(i) : Select(i);
+                return;
+            }
+        }
+        return;
+    }
     for (int i = 0; i < int(cfg.games.size()); ++i) {
         if (TileRect(l, i).contains(pos)) {
             Launch(i);
@@ -671,7 +892,19 @@ void KioskWidget::wheelEvent(QWheelEvent* event) {
     if (state != State::Menu) {
         return;
     }
+    if (cfg.s.layout == QStringLiteral("Karusell")) {
+        Select(selected + (event->angleDelta().y() < 0 ? 1 : -1));
+        return;
+    }
     const Layout l = ComputeLayout();
+    if (cfg.s.layout == QStringLiteral("Lista")) {
+        const int row_h = int(58 * cfg.s.text_scale) + 6;
+        const int content = int(40 * cfg.s.text_scale) + 6 + int(cfg.games.size()) * row_h + 16;
+        scroll_y = std::clamp(scroll_y - event->angleDelta().y(), 0,
+                              std::max(0, content - ListArea(l).height()));
+        update();
+        return;
+    }
     scroll_y = std::clamp(scroll_y - event->angleDelta().y(), 0,
                         std::max(0, l.content_h - l.grid.height()));
     update();
@@ -705,6 +938,23 @@ void KioskWidget::Select(int index) {
 }
 
 void KioskWidget::Nav(const QString& dir) {
+    const bool horizontal = dir == QStringLiteral("left") || dir == QStringLiteral("right");
+    const int step = (dir == QStringLiteral("left") || dir == QStringLiteral("up")) ? -1 : 1;
+    if (cfg.s.layout == QStringLiteral("Karusell")) {
+        if (horizontal) {
+            Select(selected + step);
+        } else if (dir == QStringLiteral("up")) {
+            header_focus = header_ids.isEmpty() ? -1 : 0;
+            update();
+        }
+        return;
+    }
+    if (cfg.s.layout == QStringLiteral("Lista")) {
+        if (!horizontal) {
+            Select(selected + step);
+        }
+        return;
+    }
     const int c = std::max(1, cfg.s.columns);
     if (dir == QStringLiteral("left")) {
         Select(selected - 1);
@@ -737,6 +987,24 @@ void KioskWidget::EnsureVisible() {
         return;
     }
     const Layout l = ComputeLayout();
+    if (cfg.s.layout == QStringLiteral("Karusell")) {
+        scroll_y = 0;
+        return;
+    }
+    if (cfg.s.layout == QStringLiteral("Lista")) {
+        const QRect area = ListArea(l);
+        const int head = int(40 * cfg.s.text_scale);
+        const QRect r = ListRow(l, selected);
+        if (r.top() < area.top() + head) {
+            scroll_y -= area.top() + head - r.top();
+        } else if (r.bottom() > area.bottom() - 8) {
+            scroll_y += r.bottom() - (area.bottom() - 8);
+        }
+        const int row_h = int(58 * cfg.s.text_scale) + 6;
+        const int content = head + 6 + int(cfg.games.size()) * row_h + 16;
+        scroll_y = std::clamp(scroll_y, 0, std::max(0, content - area.height()));
+        return;
+    }
     const QRect r = TileRect(l, selected);
     if (r.top() < l.grid.top() + l.margin) {
         scroll_y -= l.grid.top() + l.margin - r.top();
@@ -815,7 +1083,8 @@ QFont KioskWidget::Font(double px, bool bold) const {
 void KioskWidget::DrawBackground(QPainter& p) {
     const Theme& t = cfg.s.theme;
     const QRect r = rect();
-    if (cfg.s.fanart_bg && !cfg.games.empty() && state != State::Starting &&
+    if ((cfg.s.fanart_bg || cfg.s.layout == QStringLiteral("Karusell")) && !cfg.games.empty() &&
+        state != State::Starting &&
         state != State::Stopping) {
         const Game& g = cfg.games[size_t(selected)];
         const QPixmap& fan = Image(g.fanart.isEmpty() ? g.image : g.fanart);
@@ -829,7 +1098,7 @@ void KioskWidget::DrawBackground(QPainter& p) {
         const QPixmap& bg = Image(cfg.s.background_image);
         if (!bg.isNull()) {
             p.fillRect(r, t.bg);
-            p.drawPixmap(Fit(bg.size(), r, true), bg);
+            p.drawPixmap(Fit(bg.size(), r, cfg.s.background_fit != QStringLiteral("Centrera")), bg);
             return;
         }
     }
@@ -885,13 +1154,40 @@ void KioskWidget::DrawHeader(QPainter& p, const Layout& l) {
                    clock);
         right -= cw + 20;
     }
+    struct HeaderButton {
+        QString id, label;
+        bool danger;
+    };
+    std::vector<HeaderButton> hb;
+    if (cfg.s.add_button) {
+        hb.push_back({QStringLiteral("add"), QStringLiteral("＋  Lägg till spel"), false});
+    }
+    if (cfg.s.settings_button) {
+        hb.push_back({QStringLiteral("settings"), QStringLiteral("⚙  Inställningar"), false});
+        hb.push_back({QStringLiteral("witch"), QStringLiteral("☰  Witch"), false});
+    }
     if (cfg.s.exit_button) {
-        p.setFont(Font(std::clamp(width() * 0.01, 12.0, 14.0) * sc, true));
-        const QString label = QStringLiteral("⏻  Avsluta");
-        const int bw = p.fontMetrics().horizontalAdvance(label) + 28;
-        const int bh = std::max(38, int(l.header.height() * 0.55));
-        DrawButton(p, QRect(right - bw, l.header.center().y() - bh / 2, bw, bh), label,
-                   QStringLiteral("exit"), false, true);
+        hb.push_back({QStringLiteral("exit"), QStringLiteral("⏻  Avsluta"), true});
+    }
+    header_ids.clear();
+    for (const auto& b : hb) {
+        header_ids << b.id;
+    }
+    p.setFont(Font(std::clamp(width() * 0.01, 12.0, 14.0) * sc, true));
+    const int bh = std::max(38, int(l.header.height() * 0.55));
+    for (int i = int(hb.size()) - 1; i >= 0; --i) {
+        const auto& b = hb[size_t(i)];
+        const int bw = p.fontMetrics().horizontalAdvance(b.label) + 28;
+        const QRect r(right - bw, l.header.center().y() - bh / 2, bw, bh);
+        const bool focused = state == State::Menu && header_focus == i;
+        DrawButton(p, r, b.label, b.id, focused, b.danger);
+        if (focused) {
+            p.setPen(QPen(t.tile_text, 2));
+            p.setBrush(Qt::NoBrush);
+            p.drawRect(r.adjusted(-3, -3, 2, 2));
+            p.setFont(Font(std::clamp(width() * 0.01, 12.0, 14.0) * sc, true));
+        }
+        right -= bw + 8;
     }
 }
 
@@ -904,6 +1200,16 @@ void KioskWidget::DrawGrid(QPainter& p, const Layout& l) {
         p.setFont(Font(18 * cfg.s.text_scale));
         const QString text = cfg.error.isEmpty() ? QStringLiteral("Inga spel ännu.") : cfg.error;
         p.drawText(l.grid.adjusted(40, 0, -40, 0), Qt::AlignCenter | Qt::TextWordWrap, text);
+        p.restore();
+        return;
+    }
+    if (cfg.s.layout == QStringLiteral("Karusell")) {
+        DrawCarousel(p, l);
+        p.restore();
+        return;
+    }
+    if (cfg.s.layout == QStringLiteral("Lista")) {
+        DrawList(p, l);
         p.restore();
         return;
     }
@@ -945,6 +1251,282 @@ void KioskWidget::DrawGrid(QPainter& p, const Layout& l) {
     p.restore();
 }
 
+QString KioskWidget::PlatformOf(const Game& g) const {
+    if (g.IsSwitch()) {
+        return QStringLiteral("Switch");
+    }
+    if (!g.system.isEmpty()) {
+        return g.system.section(QStringLiteral("–"), -1).trimmed();
+    }
+    const QString p = g.path.toLower();
+    return p.contains(QStringLiteral("steam"))        ? QStringLiteral("Steam")
+           : p.contains(QStringLiteral("epicgames")) ? QStringLiteral("Epic")
+                                                      : QStringLiteral("PC");
+}
+
+std::vector<std::pair<int, QRect>> KioskWidget::CarouselRects(const Layout& l) const {
+    std::vector<std::pair<int, QRect>> out;
+    const int n = std::max(1, cfg.s.columns);
+    const int half = n / 2;
+    const int count = 2 * half + 1;
+    const double base = (width() - 24.0 * (count + 1)) / (count + 0.4);
+    std::vector<int> widths;
+    int total = 0;
+    for (int k = -half; k <= half; ++k) {
+        const int w = int(k == 0 ? base * 1.4 : base);
+        widths.push_back(w);
+        total += w;
+    }
+    total += 24 * (count - 1);
+    int x = (width() - total) / 2;
+    const int bottom = l.grid.bottom() - 28;
+    for (int k = -half; k <= half; ++k) {
+        const int w = widths[size_t(k + half)];
+        const int h = 8 + (w - 16) * 9 / 16 + 10;
+        const int i = selected + k;
+        if (i >= 0 && i < int(cfg.games.size())) {
+            out.emplace_back(i, QRect(x, bottom - h, w, h));
+        }
+        x += w + 24;
+    }
+    return out;
+}
+
+void KioskWidget::DrawCarousel(QPainter& p, const Layout& l) {
+    const Theme& t = cfg.s.theme;
+    const double sc = cfg.s.text_scale;
+    int strip_top = l.grid.bottom();
+    for (const auto& [i, r] : CarouselRects(l)) {
+        const Game& g = cfg.games[size_t(i)];
+        const QColor own(g.color);
+        p.fillRect(r, own.isValid() ? own : t.tile);
+        const QRect img_r = r.adjusted(8, 8, -8, -10);
+        const QPixmap& pm = Image(g.image);
+        if (!pm.isNull()) {
+            p.setRenderHint(QPainter::SmoothPixmapTransform);
+            p.drawPixmap(Fit(pm.size(), img_r, false), pm);
+        } else {
+            p.setPen(t.accent);
+            p.setFont(Font(std::min(64.0, img_r.width() * 0.28), true));
+            p.drawText(img_r, Qt::AlignCenter, g.name.left(1).toUpper());
+        }
+        if (i == selected && state == State::Menu) {
+            const int bw = cfg.s.tile_border;
+            p.setPen(QPen(t.accent, bw));
+            p.setBrush(Qt::NoBrush);
+            p.drawRect(r.adjusted(bw / 2, bw / 2, -(bw + 1) / 2, -(bw + 1) / 2));
+        }
+        strip_top = std::min(strip_top, r.top());
+    }
+    const Game& g = cfg.games[size_t(selected)];
+    const int left = std::clamp(int(width() * 0.04), 16, 48);
+    auto shadow_text = [&p](const QRect& r, int flags, const QString& text, const QColor& col) {
+        p.setPen(QColor(0, 0, 0));
+        p.drawText(r.translated(3, 3), flags, text);
+        p.setPen(col);
+        p.drawText(r, flags, text);
+    };
+    const QString line2 = [&] {
+        const auto it = stats.find(g.name);
+        QString s2;
+        if (it != stats.end()) {
+            s2 = QStringLiteral("Spelat %1 · senast %2      ")
+                     .arg(FmtMin(it->second.minutes), FmtLast(it->second.last).toLower());
+        }
+        return s2 + QStringLiteral("%1 / %2      ◀ ▶ bläddra      Enter / A spela")
+                        .arg(selected + 1)
+                        .arg(cfg.games.size());
+    }();
+    p.setFont(Font(13 * sc));
+    shadow_text(QRect(left, strip_top - 46, width() - 2 * left, 26), Qt::AlignLeft | Qt::AlignVCenter,
+                line2, t.muted);
+    if (cfg.s.show_names) {
+        p.setFont(Font(std::clamp(width() * 0.034, 24.0, 44.0) * sc, true));
+        const int h = p.fontMetrics().height();
+        shadow_text(QRect(left, strip_top - 50 - h, width() - 2 * left, h),
+                    Qt::AlignLeft | Qt::AlignBottom, g.name, t.tile_text);
+    }
+}
+
+QRect KioskWidget::ListArea(const Layout& l) const {
+    const bool details = cfg.s.list_details && width() > 1000;
+    const int w = details ? int(width() * 0.66) : width();
+    return QRect(l.grid.left(), l.grid.top(), w, l.grid.height());
+}
+
+QRect KioskWidget::ListRow(const Layout& l, int index) const {
+    const QRect area = ListArea(l);
+    const double sc = cfg.s.text_scale;
+    const int head = int(40 * sc);
+    const int row_h = int(58 * sc);
+    return QRect(area.left() + 12, area.top() + head + 6 + index * (row_h + 6) - scroll_y,
+                 area.width() - 24, row_h);
+}
+
+void KioskWidget::DrawList(QPainter& p, const Layout& l) {
+    const Theme& t = cfg.s.theme;
+    const double sc = cfg.s.text_scale;
+    const QRect area = ListArea(l);
+    const int head = int(40 * sc);
+    // kolumner: bild, namn (resten), plattform, speltid, senast, gånger
+    const int w_th = int(92 * sc), w_pl = int(100 * sc), w_ti = int(110 * sc), w_la = int(140 * sc),
+              w_co = int(70 * sc);
+    const bool narrow = area.width() < 900;
+    auto cols = [&](const QRect& r) {
+        std::vector<QRect> c;
+        int x = r.left() + 8;
+        const int name_w = r.width() - 16 - w_th - w_pl - w_ti -
+                           (narrow ? 0 : w_la + w_co) - 50;
+        c.emplace_back(x, r.top(), w_th, r.height());
+        x += w_th + 10;
+        c.emplace_back(x, r.top(), name_w, r.height());
+        x += name_w + 10;
+        c.emplace_back(x, r.top(), w_pl, r.height());
+        x += w_pl + 10;
+        c.emplace_back(x, r.top(), w_ti, r.height());
+        x += w_ti + 10;
+        if (!narrow) {
+            c.emplace_back(x, r.top(), w_la, r.height());
+            x += w_la + 10;
+            c.emplace_back(x, r.top(), w_co, r.height());
+        }
+        return c;
+    };
+    p.save();
+    p.setClipRect(area.adjusted(0, head, 0, 0));
+    p.setFont(Font(12 * sc));
+    for (int i = 0; i < int(cfg.games.size()); ++i) {
+        const QRect r = ListRow(l, i);
+        if (r.bottom() < area.top() + head || r.top() > area.bottom()) {
+            continue;
+        }
+        const Game& g = cfg.games[size_t(i)];
+        const QColor own(g.color);
+        p.fillRect(r, own.isValid() ? own : t.tile);
+        const auto c = cols(r);
+        const QPixmap& pm = Image(g.image);
+        const QRect th = c[0].adjusted(0, 6, 0, -6);
+        if (!pm.isNull()) {
+            p.setRenderHint(QPainter::SmoothPixmapTransform);
+            p.drawPixmap(Fit(pm.size(), th, false), pm);
+        } else {
+            p.setPen(t.accent);
+            p.setFont(Font(20, true));
+            p.drawText(th, Qt::AlignCenter, g.name.left(1).toUpper());
+        }
+        const auto it = stats.find(g.name);
+        const Stats st = it == stats.end() ? Stats{} : it->second;
+        p.setPen(t.tile_text);
+        p.setFont(Font(14 * sc, true));
+        p.drawText(c[1], Qt::AlignVCenter | Qt::AlignLeft,
+                   p.fontMetrics().elidedText(g.name, Qt::ElideRight, c[1].width()));
+        p.setPen(t.muted);
+        p.setFont(Font(12 * sc));
+        p.drawText(c[2], Qt::AlignVCenter, PlatformOf(g));
+        p.drawText(c[3], Qt::AlignVCenter, FmtMin(st.minutes));
+        if (!narrow) {
+            p.drawText(c[4], Qt::AlignVCenter, FmtLast(st.last));
+            p.drawText(c[5], Qt::AlignVCenter, st.count ? QString::number(st.count) : QStringLiteral("–"));
+        }
+        if (i == selected && state == State::Menu) {
+            const int bw = std::max(2, cfg.s.tile_border / 2 + 1);
+            p.setPen(QPen(t.accent, bw));
+            p.setBrush(Qt::NoBrush);
+            p.drawRect(r.adjusted(bw / 2, bw / 2, -(bw + 1) / 2, -(bw + 1) / 2));
+        }
+    }
+    p.restore();
+    // rubrikrad
+    const QRect hr(area.left(), area.top(), area.width(), head);
+    p.fillRect(hr, t.header);
+    const auto hc = cols(QRect(area.left() + 12, area.top(), area.width() - 24, head));
+    const QStringList titles = {QString{}, QStringLiteral("Namn"), QStringLiteral("Plattform"),
+                                QStringLiteral("Speltid"), QStringLiteral("Senast spelad"),
+                                QStringLiteral("Gånger")};
+    p.setFont(Font(12 * sc, true));
+    for (size_t k = 0; k < hc.size(); ++k) {
+        const bool on = (k == 1 && cfg.s.sort_order == QStringLiteral("Namn")) ||
+                        (k == 3 && cfg.s.sort_order == QStringLiteral("Mest spelad")) ||
+                        (k == 4 && cfg.s.sort_order == QStringLiteral("Senast spelad"));
+        p.setPen(on ? t.accent : t.muted);
+        p.drawText(hc[k], Qt::AlignVCenter, titles[qsizetype(k)] + (on ? QStringLiteral(" ▼") : QString{}));
+    }
+    if (cfg.s.list_details && width() > 1000) {
+        DrawDetails(p, QRect(area.right() + 1, l.grid.top(), width() - area.width(), l.grid.height()));
+    }
+}
+
+void KioskWidget::DrawDetails(QPainter& p, const QRect& r) {
+    const Theme& t = cfg.s.theme;
+    const double sc = cfg.s.text_scale;
+    p.fillRect(r, t.header);
+    if (cfg.games.empty()) {
+        return;
+    }
+    const Game& g = cfg.games[size_t(selected)];
+    const QRect fan_r(r.left(), r.top(), r.width(), int(r.width() / 2.1));
+    p.fillRect(fan_r, t.tile);
+    const QPixmap& fan = Image(g.fanart.isEmpty() ? g.image : g.fanart);
+    if (!fan.isNull()) {
+        p.save();
+        p.setClipRect(fan_r);
+        p.setRenderHint(QPainter::SmoothPixmapTransform);
+        p.drawPixmap(Fit(fan.size(), fan_r, true), fan);
+        p.restore();
+    }
+    const int x = r.left() + 22, w = r.width() - 44;
+    int y = fan_r.bottom() + 16;
+    p.setPen(t.tile_text);
+    p.setFont(Font(22 * sc, true));
+    const QRect name_r = p.fontMetrics().boundingRect(QRect(x, y, w, 200), Qt::TextWordWrap, g.name);
+    p.drawText(QRect(x, y, w, name_r.height()), Qt::TextWordWrap, g.name);
+    y += name_r.height() + 6;
+    QStringList sub = {PlatformOf(g)};
+    if (!g.year.isEmpty()) {
+        sub << g.year;
+    }
+    if (!g.genre.isEmpty()) {
+        sub << g.genre;
+    }
+    p.setPen(t.accent);
+    p.setFont(Font(13 * sc));
+    p.drawText(QRect(x, y, w, 20), Qt::AlignLeft, sub.join(QStringLiteral(" · ")));
+    y += 22;
+    if (!g.developer.isEmpty()) {
+        p.setPen(t.muted);
+        p.setFont(Font(12 * sc));
+        p.drawText(QRect(x, y, w, 20), Qt::AlignLeft, QStringLiteral("Utvecklare: %1").arg(g.developer));
+        y += 22;
+    }
+    const auto it = stats.find(g.name);
+    const Stats st = it == stats.end() ? Stats{} : it->second;
+    const double lim = g.session_minutes >= 0 ? g.session_minutes : cfg.s.session_minutes;
+    const std::vector<std::pair<QString, QString>> rows = {
+        {QStringLiteral("Speltid"), FmtMin(st.minutes)},
+        {QStringLiteral("Spelat"), st.count ? QStringLiteral("%1 %2").arg(st.count).arg(
+                                                  st.count == 1 ? QStringLiteral("gång")
+                                                                : QStringLiteral("gånger"))
+                                            : QStringLiteral("Aldrig")},
+        {QStringLiteral("Senast"), FmtLast(st.last)},
+        {QStringLiteral("Tidsgräns"), lim > 0 ? QStringLiteral("%1 min").arg(lim) : QStringLiteral("Ingen")},
+    };
+    y += 8;
+    p.setFont(Font(13 * sc));
+    for (const auto& [k, v] : rows) {
+        p.setPen(t.muted);
+        p.drawText(QRect(x, y, 110, 22), Qt::AlignLeft, k);
+        p.setPen(t.tile_text);
+        p.drawText(QRect(x + 110, y, w - 110, 22), Qt::AlignLeft, v);
+        y += 22;
+    }
+    y += 12;
+    p.setPen(g.description.isEmpty() ? t.muted : t.tile_text);
+    p.drawText(QRect(x, y, w, r.bottom() - y - 10), Qt::TextWordWrap,
+               g.description.isEmpty()
+                   ? QStringLiteral("Ingen beskrivning ännu – hämtas från Steam med ⬇ Hämta omslag.")
+                   : g.description);
+}
+
 void KioskWidget::DrawFooter(QPainter& p, const Layout& l) {
     const Theme& t = cfg.s.theme;
     QString text = message;
@@ -952,7 +1534,7 @@ void KioskWidget::DrawFooter(QPainter& p, const Layout& l) {
     if (text.isEmpty() && cfg.s.show_hint) {
         text = QStringLiteral("Välj med piltangenterna eller kontrollen, starta med Enter / A");
         if (cfg.s.pad_enabled) {
-            text += QStringLiteral("   ·   Xbox-knappen under spel: paus och meny");
+            text += QStringLiteral("   ·   ⧉ = knapparna   ·   Xbox-knappen under spel: paus och meny");
         }
         if (cfg.s.session_minutes > 0) {
             text += QStringLiteral("   ·   Speltid per pass: %1 min").arg(cfg.s.session_minutes);
@@ -1048,8 +1630,11 @@ void KioskWidget::DrawPin(QPainter& p) {
     p.fillRect(box, t.header);
     p.setPen(t.tile_text);
     p.setFont(Font(22, true));
-    p.drawText(QRect(box.x(), box.y() + 16, box.width(), 34), Qt::AlignCenter,
-               QStringLiteral("Avsluta kiosken"));
+    const QString title = pin_action == QStringLiteral("settings") ? QStringLiteral("Inställningar")
+                          : pin_action == QStringLiteral("add")    ? QStringLiteral("Lägg till spel")
+                          : pin_action == QStringLiteral("witch")  ? QStringLiteral("Witch-menyer")
+                                                                   : QStringLiteral("Avsluta kiosken");
+    p.drawText(QRect(box.x(), box.y() + 16, box.width(), 34), Qt::AlignCenter, title);
     p.setPen(t.muted);
     p.setFont(Font(14));
     p.drawText(QRect(box.x(), box.y() + 52, box.width(), 22), Qt::AlignCenter,

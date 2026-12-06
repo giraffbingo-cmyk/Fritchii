@@ -235,6 +235,8 @@ add_executable(yuzu
     main_window.h main_window.cpp main.ui
     kiosk/kiosk_config.cpp
     kiosk/kiosk_config.h
+    kiosk/kiosk_dialogs.cpp
+    kiosk/kiosk_dialogs.h
     kiosk/kiosk_pad.cpp
     kiosk/kiosk_pad.h
     kiosk/kiosk_widget.cpp

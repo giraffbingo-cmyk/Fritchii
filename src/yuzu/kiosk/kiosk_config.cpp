@@ -161,6 +161,14 @@ bool Config::Load(const QString& p) {
     s.show_names = Bool(st, "show_names", s.show_names);
     s.exit_button = Bool(st, "exit_button", s.exit_button);
     s.exit_requires_pin = Bool(st, "exit_requires_pin", s.exit_requires_pin);
+    s.settings_button = Bool(st, "settings_button", s.settings_button);
+    s.settings_requires_pin = Bool(st, "settings_requires_pin", s.settings_requires_pin);
+    s.add_button = Bool(st, "add_button", s.add_button);
+    s.add_requires_pin = Bool(st, "add_requires_pin", s.add_requires_pin);
+    s.layout = Str(st, "layout", s.layout);
+    s.sort_order = Str(st, "sort_order", s.sort_order);
+    s.list_details = Bool(st, "list_details", s.list_details);
+    s.background_fit = Str(st, "background_fit", s.background_fit);
     s.logging = Bool(st, "logging", s.logging);
     s.fanart_bg = Bool(st, "fanart_bg", s.fanart_bg);
     s.always_on_top = Bool(st, "always_on_top", s.always_on_top);
@@ -209,6 +217,10 @@ bool Config::Load(const QString& p) {
         g.rom = Str(o, "rom");
         g.system = Str(o, "system");
         g.color = Str(o, "color");
+        g.genre = Str(o, "genre");
+        g.year = Str(o, "year");
+        g.developer = Str(o, "developer");
+        g.description = Str(o, "description");
         g.session_minutes = o.contains(QStringLiteral("session_minutes"))
                                 ? Num(o, "session_minutes", -1)
                                 : -1;

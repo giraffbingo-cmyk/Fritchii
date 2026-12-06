@@ -26,6 +26,7 @@ struct Game {
     QString rom;       // Switch-spel: spelfilen (.nsp/.xci/.nup/exefs\main)
     QString system;
     QString color;     // egen rutfärg
+    QString genre, year, developer, description;
     double session_minutes = -1; // -1 = använd den vanliga inställningen
 
     bool IsSwitch() const;
@@ -53,6 +54,14 @@ struct Settings {
     bool show_names = true;
     bool exit_button = true;
     bool exit_requires_pin = true;
+    bool settings_button = true;
+    bool settings_requires_pin = true;
+    bool add_button = true;
+    bool add_requires_pin = true;
+    QString layout = QStringLiteral("Rutnät"); // Rutnät, Karusell, Lista
+    QString sort_order = QStringLiteral("Egen ordning");
+    bool list_details = true;
+    QString background_fit = QStringLiteral("Fyll skärmen");
     bool logging = true;
     bool fanart_bg = false;
     bool always_on_top = true;
