@@ -233,6 +233,14 @@ add_executable(yuzu
     data_widget.ui
     ryujinx_dialog.h ryujinx_dialog.cpp ryujinx_dialog.ui
     main_window.h main_window.cpp main.ui
+    kiosk/kiosk_config.cpp
+    kiosk/kiosk_config.h
+    kiosk/kiosk_pad.cpp
+    kiosk/kiosk_pad.h
+    kiosk/kiosk_widget.cpp
+    kiosk/kiosk_widget.h
+    kiosk/kiosk_win.cpp
+    kiosk/kiosk_win.h
 
     configuration/system/new_user_dialog.h configuration/system/new_user_dialog.cpp configuration/system/new_user_dialog.ui
     configuration/system/profile_avatar_dialog.h configuration/system/profile_avatar_dialog.cpp
@@ -411,6 +419,10 @@ elseif(WIN32)
 endif()
 
 target_link_libraries(yuzu PRIVATE nlohmann_json::nlohmann_json)
+if (WIN32)
+    # Spelkiosken: genvägar (IShellLink), ShellExecute och fönster
+    target_link_libraries(yuzu PRIVATE ole32 uuid shell32 user32)
+endif()
 target_link_libraries(yuzu PRIVATE common core input_common frontend_common network video_core qt_common)
 target_link_libraries(yuzu PRIVATE Boost::headers Qt6::Widgets Qt6::Charts Qt6::Concurrent Qt6::Network)
 # Unpacks NVIDIA's files from the Streamline release (nvidia_dlss_panel.cpp).

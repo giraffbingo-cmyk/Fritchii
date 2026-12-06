@@ -1,0 +1,416 @@
+// SPDX-FileCopyrightText: Copyright 2026 Witch
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include "yuzu/kiosk/kiosk_win.h"
+
+#include <iterator>
+#include <map>
+#include <vector>
+
+#include <QCoreApplication>
+#include <QDir>
+#include <QFileInfo>
+
+#include "yuzu/kiosk/kiosk_config.h"
+
+#ifdef _WIN32
+#include <windows.h>
+#include <objbase.h>
+#include <shellapi.h>
+#include <shlobj.h>
+#include <shobjidl.h>
+#include <tlhelp32.h>
+#endif
+
+namespace Kiosk::Win {
+
+#ifdef _WIN32
+
+namespace {
+
+struct Proc {
+    DWORD pid;
+    DWORD ppid;
+    QString exe;
+};
+
+std::vector<Proc> ListProcesses() {
+    std::vector<Proc> out;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) {
+        return out;
+    }
+    PROCESSENTRY32W pe{};
+    pe.dwSize = sizeof(pe);
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            out.push_back({pe.th32ProcessID, pe.th32ParentProcessID,
+                           QString::fromWCharArray(pe.szExeFile)});
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return out;
+}
+
+QString ProcPath(DWORD pid) {
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) {
+        return {};
+    }
+    wchar_t buf[MAX_PATH * 2];
+    DWORD len = DWORD(std::size(buf));
+    QString out;
+    if (QueryFullProcessImageNameW(h, 0, buf, &len)) {
+        out = QString::fromWCharArray(buf, int(len));
+    }
+    CloseHandle(h);
+    return out;
+}
+
+QString Norm(const QString& p) {
+    return QDir::toNativeSeparators(QDir::cleanPath(p)).toLower();
+}
+
+QString QuoteArg(const QString& a) {
+    if (!a.isEmpty() && !a.contains(QLatin1Char(' ')) && !a.contains(QLatin1Char('\t')) &&
+        !a.contains(QLatin1Char('"'))) {
+        return a;
+    }
+    QString out = QStringLiteral("\"");
+    int slashes = 0;
+    for (const QChar c : a) {
+        if (c == QLatin1Char('\\')) {
+            ++slashes;
+            continue;
+        }
+        if (c == QLatin1Char('"')) {
+            out += QString(slashes * 2 + 1, QLatin1Char('\\'));
+        } else {
+            out += QString(slashes, QLatin1Char('\\'));
+        }
+        slashes = 0;
+        out += c;
+    }
+    out += QString(slashes * 2, QLatin1Char('\\'));
+    out += QLatin1Char('"');
+    return out;
+}
+
+struct EnumCtx {
+    const QSet<quint32>* pids;
+    std::vector<HWND> found;
+    bool include_hidden;
+};
+
+BOOL CALLBACK EnumProc(HWND hwnd, LPARAM lp) {
+    auto* ctx = reinterpret_cast<EnumCtx*>(lp);
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (ctx->pids->contains(pid) && !GetWindow(hwnd, GW_OWNER) &&
+        (ctx->include_hidden || IsWindowVisible(hwnd))) {
+        ctx->found.push_back(hwnd);
+    }
+    return TRUE;
+}
+
+std::vector<HWND> WindowsOf(const QSet<quint32>& pids, bool include_hidden = false) {
+    EnumCtx ctx{&pids, {}, include_hidden};
+    EnumWindows(EnumProc, reinterpret_cast<LPARAM>(&ctx));
+    return ctx.found;
+}
+
+} // namespace
+
+QString LnkTarget(const QString& lnk) {
+    const HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    QString out;
+    IShellLinkW* link = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_IShellLinkW,
+                                   reinterpret_cast<void**>(&link)))) {
+        IPersistFile* file = nullptr;
+        if (SUCCEEDED(link->QueryInterface(IID_IPersistFile, reinterpret_cast<void**>(&file)))) {
+            if (SUCCEEDED(file->Load(reinterpret_cast<LPCWSTR>(lnk.utf16()), STGM_READ))) {
+                wchar_t buf[MAX_PATH * 2]{};
+                if (SUCCEEDED(link->GetPath(buf, int(std::size(buf)), nullptr, 0))) {
+                    out = QString::fromWCharArray(buf);
+                }
+            }
+            file->Release();
+        }
+        link->Release();
+    }
+    if (init == S_OK || init == S_FALSE) {
+        CoUninitialize();
+    }
+    return out;
+}
+
+quint32 Launch(const Game& g, QString* error) {
+    const QString path = ExpandEnv(g.path);
+    const QString low = path.toLower();
+    error->clear();
+    if (path.contains(QStringLiteral("://")) || low.endsWith(QStringLiteral(".url")) ||
+        low.endsWith(QStringLiteral(".lnk"))) {
+        SHELLEXECUTEINFOW sei{};
+        sei.cbSize = sizeof(sei);
+        sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI;
+        sei.lpVerb = L"open";
+        sei.lpFile = reinterpret_cast<LPCWSTR>(path.utf16());
+        sei.nShow = SW_SHOWNORMAL;
+        if (!ShellExecuteExW(&sei)) {
+            *error = QStringLiteral("Windows kunde inte öppna %1 (fel %2)")
+                         .arg(QDir::toNativeSeparators(path))
+                         .arg(GetLastError());
+            return 0;
+        }
+        quint32 pid = 0;
+        if (sei.hProcess) {
+            pid = GetProcessId(sei.hProcess);
+            CloseHandle(sei.hProcess);
+        }
+        return pid;
+    }
+    if (!QFileInfo::exists(path)) {
+        *error = QStringLiteral("Spelfilen finns inte: %1").arg(QDir::toNativeSeparators(path));
+        return 0;
+    }
+    QString cmd = QuoteArg(QDir::toNativeSeparators(path));
+    for (const auto& a : g.args) {
+        cmd += QLatin1Char(' ') + QuoteArg(a);
+    }
+    QString cwd = g.workdir.isEmpty() ? QFileInfo(path).absolutePath() : g.workdir;
+    cwd = QDir::toNativeSeparators(cwd);
+    std::wstring wcmd = cmd.toStdWString();
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(nullptr, wcmd.data(), nullptr, nullptr, FALSE, 0, nullptr,
+                        reinterpret_cast<LPCWSTR>(cwd.utf16()), &si, &pi)) {
+        const DWORD err = GetLastError();
+        if (err == ERROR_ELEVATION_REQUIRED) { // spelet kräver administratör: låt Windows fråga
+            SHELLEXECUTEINFOW sei{};
+            sei.cbSize = sizeof(sei);
+            sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+            sei.lpVerb = L"runas";
+            const QString native = QDir::toNativeSeparators(path);
+            QStringList qa;
+            for (const auto& a : g.args) {
+                qa << QuoteArg(a);
+            }
+            const QString params = qa.join(QLatin1Char(' '));
+            sei.lpFile = reinterpret_cast<LPCWSTR>(native.utf16());
+            sei.lpParameters = reinterpret_cast<LPCWSTR>(params.utf16());
+            sei.lpDirectory = reinterpret_cast<LPCWSTR>(cwd.utf16());
+            sei.nShow = SW_SHOWNORMAL;
+            if (ShellExecuteExW(&sei) && sei.hProcess) {
+                const quint32 pid = GetProcessId(sei.hProcess);
+                CloseHandle(sei.hProcess);
+                return pid;
+            }
+        }
+        *error = QStringLiteral("Kunde inte starta %1 (fel %2)").arg(QFileInfo(path).fileName()).arg(err);
+        return 0;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return pi.dwProcessId;
+}
+
+QString GameFolder(const Game& g) {
+    QString path = ExpandEnv(g.path);
+    if (path.toLower().endsWith(QStringLiteral(".lnk"))) {
+        path = LnkTarget(path);
+    }
+    if (path.isEmpty() || path.contains(QStringLiteral("://")) || !QFileInfo(path).isFile()) {
+        return {};
+    }
+    const QString folder = QFileInfo(path).absolutePath();
+    const QString n = Norm(folder);
+    const QString home = QDir::homePath();
+    const QString win = QString::fromLocal8Bit(qgetenv("SystemRoot"));
+    const QStringList generic = {
+        win.isEmpty() ? QStringLiteral("C:/Windows") : win,
+        home,
+        home + QStringLiteral("/Desktop"),
+        home + QStringLiteral("/Downloads"),
+        home + QStringLiteral("/Documents"),
+        QString::fromLocal8Bit(qgetenv("ProgramFiles")),
+        QString::fromLocal8Bit(qgetenv("ProgramFiles(x86)")),
+        QCoreApplication::applicationDirPath(), // Witch själv
+    };
+    for (const auto& gd : generic) {
+        if (!gd.isEmpty() && Norm(gd) == n) {
+            return {};
+        }
+    }
+    if (n.size() <= 3 || n.contains(QStringLiteral("system32"))) { // en hel enhet (t.ex. D:)
+        return {};
+    }
+    return folder;
+}
+
+QSet<quint32> GamePids(const QString& process, const QString& folder, quint32 root_pid) {
+    QSet<quint32> found;
+    const auto procs = ListProcesses();
+    const DWORD me = GetCurrentProcessId();
+    const QString nl = process.toLower();
+    const QString fl = folder.isEmpty() ? QString{} : Norm(folder) + QLatin1Char('\\');
+    QSet<quint32> alive;
+    std::multimap<DWORD, DWORD> children;
+    for (const auto& p : procs) {
+        alive.insert(p.pid);
+        children.emplace(p.ppid, p.pid);
+        if (p.pid == 0 || p.pid == 4 || p.pid == me) {
+            continue;
+        }
+        if (!nl.isEmpty() && p.exe.toLower() == nl) {
+            found.insert(p.pid);
+        } else if (!fl.isEmpty()) {
+            const QString pp = ProcPath(p.pid);
+            if (!pp.isEmpty() && Norm(pp).startsWith(fl)) {
+                found.insert(p.pid);
+            }
+        }
+    }
+    if (root_pid && alive.contains(root_pid) && root_pid != me) {
+        found.insert(root_pid);
+    }
+    QList<quint32> stack = found.values(); // barnprocesser (t.ex. startprogram -> spel)
+    while (!stack.isEmpty()) {
+        const DWORD pid = stack.takeLast();
+        auto range = children.equal_range(pid);
+        for (auto it = range.first; it != range.second; ++it) {
+            if (!found.contains(it->second) && it->second != me) {
+                found.insert(it->second);
+                stack.append(it->second);
+            }
+        }
+    }
+    return found;
+}
+
+void PostClose(const QSet<quint32>& pids) {
+    for (HWND h : WindowsOf(pids)) {
+        PostMessageW(h, WM_CLOSE, 0, 0);
+    }
+}
+
+bool Terminate(const QSet<quint32>& pids) {
+    bool ok = true;
+    for (const quint32 pid : pids) {
+        HANDLE h = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
+        if (!h || !TerminateProcess(h, 1)) {
+            ok = false;
+        }
+        if (h) {
+            CloseHandle(h);
+        }
+    }
+    return ok;
+}
+
+void MinimizeWindows(const QSet<quint32>& pids) {
+    for (HWND h : WindowsOf(pids)) {
+        ShowWindow(h, SW_MINIMIZE);
+    }
+}
+
+void RestoreWindows(const QSet<quint32>& pids) {
+    const auto wins = WindowsOf(pids, true);
+    HWND first = nullptr;
+    for (HWND h : wins) {
+        if (!IsWindowVisible(h) && !IsIconic(h)) {
+            continue; // dolda hjälpfönster
+        }
+        ShowWindow(h, IsIconic(h) ? SW_RESTORE : SW_SHOW);
+        if (!first) {
+            first = h;
+        }
+    }
+    if (first) {
+        ForceForeground(reinterpret_cast<quintptr>(first));
+    }
+}
+
+void ForceForeground(quintptr handle) {
+    HWND hwnd = reinterpret_cast<HWND>(handle);
+    if (!hwnd) {
+        return;
+    }
+    HWND fg = GetForegroundWindow();
+    const DWORD fg_tid = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
+    const DWORD me = GetCurrentThreadId();
+    keybd_event(VK_MENU, 0, 0, 0); // Alt ned/upp låser upp Windows förgrundsspärr
+    keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0);
+    const bool attached = fg_tid && fg_tid != me && AttachThreadInput(me, fg_tid, TRUE);
+    ShowWindow(hwnd, IsIconic(hwnd) ? SW_RESTORE : SW_SHOW);
+    BringWindowToTop(hwnd);
+    SetForegroundWindow(hwnd);
+    SetActiveWindow(hwnd);
+    if (attached) {
+        AttachThreadInput(me, fg_tid, FALSE);
+    }
+}
+
+void SetTopmost(quintptr handle, bool on) {
+    SetWindowPos(reinterpret_cast<HWND>(handle), on ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+}
+
+void MoveCursorBy(int dx, int dy) {
+    POINT pt{};
+    GetCursorPos(&pt);
+    SetCursorPos(pt.x + dx, pt.y + dy);
+}
+
+void MouseButton(bool left, bool down) {
+    INPUT in{};
+    in.type = INPUT_MOUSE;
+    in.mi.dwFlags = left ? (down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP)
+                         : (down ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP);
+    SendInput(1, &in, sizeof(in));
+}
+
+void MouseWheel(int delta) {
+    INPUT in{};
+    in.type = INPUT_MOUSE;
+    in.mi.dwFlags = MOUSEEVENTF_WHEEL;
+    in.mi.mouseData = DWORD(delta);
+    SendInput(1, &in, sizeof(in));
+}
+
+void ParkCursor() {
+    SetCursorPos(GetSystemMetrics(SM_CXSCREEN) - 1, GetSystemMetrics(SM_CYSCREEN) - 1);
+}
+
+#else // inte Windows: kiosken visar bara Switch-spel
+
+QString LnkTarget(const QString&) {
+    return {};
+}
+quint32 Launch(const Game&, QString* error) {
+    *error = QStringLiteral("PC-spel kan bara startas i Windows.");
+    return 0;
+}
+QString GameFolder(const Game&) {
+    return {};
+}
+QSet<quint32> GamePids(const QString&, const QString&, quint32) {
+    return {};
+}
+void PostClose(const QSet<quint32>&) {}
+bool Terminate(const QSet<quint32>&) {
+    return true;
+}
+void MinimizeWindows(const QSet<quint32>&) {}
+void RestoreWindows(const QSet<quint32>&) {}
+void ForceForeground(quintptr) {}
+void SetTopmost(quintptr, bool) {}
+void MoveCursorBy(int, int) {}
+void MouseButton(bool, bool) {}
+void MouseWheel(int) {}
+void ParkCursor() {}
+
+#endif
+
+} // namespace Kiosk::Win

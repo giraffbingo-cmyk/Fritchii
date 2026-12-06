@@ -23,6 +23,7 @@
 
 #include "common/fs/ryujinx_compat.h"
 #include "main_window.h"
+#include "kiosk/kiosk_widget.h"
 #include "network/network.h"
 #include "qt_common/discord/discord.h"
 #include "ui_main.h"
@@ -432,6 +433,13 @@ MainWindow::MainWindow(bool has_broken_vulkan)
 
     SetDefaultUIGeometry();
     RestoreUIState();
+    if (kiosk_mode) { // kiosken: allt i ett fönster, alltid helskärm
+        ui->action_Single_Window_Mode->setChecked(true);
+        ToggleWindowMode();
+        game_list->hide();
+        ui->action_Fullscreen->setChecked(true);
+        EnterKioskFullscreen();
+    }
 
     ConnectMenuEvents();
     ConnectWidgetEvents();
@@ -1239,6 +1247,78 @@ void MainWindow::InitializeWidgets() {
 
     statusBar()->setVisible(true);
     setStyleSheet(QStringLiteral("QStatusBar::item{border: none;}"));
+
+    SetupKiosk();
+}
+
+void MainWindow::SetupKiosk() {
+    kiosk_mode = !QCoreApplication::arguments().contains(QStringLiteral("--emulator"));
+    if (!kiosk_mode) {
+        return;
+    }
+    Kiosk::Host host;
+    host.boot_switch = [this](const QString& file) {
+        BootGame(file, ApplicationAppletParameters());
+    };
+    host.emu_running = [this] { return emulation_running; };
+    host.pause_emu = [this] {
+        if (emulation_running && QtCommon::emu_thread && QtCommon::emu_thread->IsRunning()) {
+            OnPauseGame();
+        }
+    };
+    host.resume_emu = [this] {
+        if (emulation_running && QtCommon::emu_thread && !QtCommon::emu_thread->IsRunning()) {
+            OnStartGame();
+        }
+        if (emulation_running) {
+            render_window->setFocus();
+        }
+    };
+    host.stop_emu = [this] {
+        if (!emulation_running) {
+            kiosk->OnEmulationStopped();
+            return;
+        }
+        play_time_manager->Stop();
+        if (!OnShutdownBegin()) {
+            OnEmulationStopped();
+        }
+    };
+    host.show_render = [this](bool on) {
+        if (emulation_running && !loading_screen->isVisible()) {
+            render_window->setVisible(on);
+            if (on) {
+                render_window->setFocus();
+            }
+        }
+    };
+    host.show_emu_menus = [this](bool on) { ui->menubar->setVisible(on); };
+    host.enter_fullscreen = [this] { EnterKioskFullscreen(); };
+    host.quit = [this] {
+        kiosk_quit = true;
+        close();
+    };
+    kiosk = new Kiosk::KioskWidget(std::move(host), this);
+    ui->horizontalLayout->addWidget(kiosk);
+    game_list->hide();
+    game_list_placeholder->hide();
+    kiosk->show();
+    kiosk->setFocus();
+}
+
+void MainWindow::EnterKioskFullscreen() {
+    ui->menubar->hide();
+    statusBar()->hide();
+    if (!(windowFlags() & Qt::FramelessWindowHint)) {
+        setWindowFlags(windowFlags() | Qt::FramelessWindowHint);
+    }
+    const QScreen* on = window()->screen() ? window()->screen() : QGuiApplication::primaryScreen();
+    const QRect g = on->geometry();
+    // en pixel högre än skärmen: Windows behandlar det då inte som exklusiv helskärm
+    setGeometry(g.x(), g.y(), g.width(), g.height() + 1);
+    if (!isVisible()) {
+        show();
+    }
 }
 
 void MainWindow::InitializeDebugWidgets() {
@@ -1411,7 +1491,7 @@ void MainWindow::RestoreUIState() {
     game_list->SetFilterVisible(ui->action_Show_Filter_Bar->isChecked());
 
     ui->action_Show_Status_Bar->setChecked(UISettings::values.show_status_bar.GetValue());
-    statusBar()->setVisible(ui->action_Show_Status_Bar->isChecked());
+    statusBar()->setVisible(!kiosk_mode && ui->action_Show_Status_Bar->isChecked());
 
     ui->action_Show_Performance_Overlay->setChecked(
         UISettings::values.show_perf_overlay.GetValue());
@@ -2096,6 +2176,9 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
 
     // Update the GUI
     UpdateStatusButtons();
+    if (kiosk && kiosk->isVisible()) {
+        kiosk->OnExternalBoot(); // t.ex. startad med -g: kiosken håller sig undan
+    }
     if (ui->action_Single_Window_Mode->isChecked()) {
         game_list->hide();
         game_list_placeholder->hide();
@@ -2288,12 +2371,18 @@ void MainWindow::OnEmulationStopped() {
     render_window->hide();
     loading_screen->hide();
     loading_screen->Clear();
-    if (game_list->IsEmpty()) {
+    if (kiosk) {
+        game_list->hide();
+        game_list_placeholder->hide();
+        kiosk->OnEmulationStopped();
+    } else if (game_list->IsEmpty()) {
         game_list_placeholder->show();
     } else {
         game_list->show();
     }
-    game_list->SetFilterFocus();
+    if (!kiosk) {
+        game_list->SetFilterFocus();
+    }
     tas_label->clear();
     input_subsystem->GetTas()->Stop();
     OnTasStateChanged();
@@ -3348,6 +3437,10 @@ void MainWindow::OnOpenUserHandbook() {
 }
 
 void MainWindow::ToggleFullscreen() {
+    if (kiosk_mode) { // kiosken är alltid i helskärm
+        ui->action_Fullscreen->setChecked(true);
+        return;
+    }
     if (!emulation_running) {
         return;
     }
@@ -3377,6 +3470,10 @@ bool MainWindow::UsingExclusiveFullscreen() {
 }
 
 void MainWindow::ShowFullscreen() {
+    if (kiosk_mode) {
+        EnterKioskFullscreen();
+        return;
+    }
     const auto show_fullscreen = [this](QWidget* window) {
         if (UsingExclusiveFullscreen()) {
             window->showFullScreen();
@@ -3405,6 +3502,9 @@ void MainWindow::ShowFullscreen() {
 }
 
 void MainWindow::HideFullscreen() {
+    if (kiosk_mode) {
+        return;
+    }
     if (ui->action_Single_Window_Mode->isChecked()) {
         if (UsingExclusiveFullscreen()) {
             showNormal();
@@ -3417,7 +3517,7 @@ void MainWindow::HideFullscreen() {
             show();
         }
 
-        statusBar()->setVisible(ui->action_Show_Status_Bar->isChecked());
+        statusBar()->setVisible(!kiosk_mode && ui->action_Show_Status_Bar->isChecked());
         ui->menubar->show();
     } else {
         if (UsingExclusiveFullscreen()) {
@@ -4054,7 +4154,7 @@ void MainWindow::OnToggleFilterBar() {
 }
 
 void MainWindow::OnToggleStatusBar() {
-    statusBar()->setVisible(ui->action_Show_Status_Bar->isChecked());
+    statusBar()->setVisible(!kiosk_mode && ui->action_Show_Status_Bar->isChecked());
 }
 
 void MainWindow::OnTogglePerfOverlay() {
@@ -5023,7 +5123,11 @@ bool MainWindow::ConfirmClose() {
 }
 
 void MainWindow::closeEvent(QCloseEvent* event) {
-    if (!close_pending && !ConfirmClose()) {
+    if (kiosk_mode && !kiosk_quit) { // kiosken stängs bara med Avsluta (och PIN-kod)
+        event->ignore();
+        return;
+    }
+    if (!close_pending && !kiosk_quit && !ConfirmClose()) {
         event->ignore();
         return;
     }

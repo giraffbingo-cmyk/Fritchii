@@ -66,6 +66,9 @@ class ConfigurePostProcessing;
 enum class GameListOpenTarget;
 enum class DumpRomFSTarget;
 class GameListPlaceholder;
+namespace Kiosk {
+class KioskWidget;
+}
 
 class QtAmiiboSettingsDialog;
 class QtControllerSelectorDialog;
@@ -411,6 +414,9 @@ private slots:
     bool UsingExclusiveFullscreen();
     void ShowFullscreen();
     void HideFullscreen();
+    /// Spelkiosken (Witch startar i den om inte --emulator anges)
+    void SetupKiosk();
+    void EnterKioskFullscreen();
     void ToggleWindowMode();
     void ResetWindowSize(u32 width, u32 height);
     void ResetWindowSize720();
@@ -520,6 +526,9 @@ private:
 #endif
 
     GameListPlaceholder* game_list_placeholder = nullptr;
+    Kiosk::KioskWidget* kiosk = nullptr;
+    bool kiosk_mode = false;
+    bool kiosk_quit = false;
 
     std::vector<VkDeviceInfo::Record> vk_device_records;
 
