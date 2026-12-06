@@ -36,6 +36,7 @@
 
 #include "yuzu/kiosk/kiosk_config.h"
 #include "yuzu/kiosk/kiosk_saves.h"
+#include "yuzu/kiosk/kiosk_win.h"
 
 namespace Kiosk {
 
@@ -774,6 +775,54 @@ SettingsDialog::SettingsDialog(Config& cfg_, QWidget* parent) : QDialog(parent),
         scroll->setWidgetResizable(true);
         scroll->setWidget(page);
         tabs->addTab(scroll, tab);
+    }
+
+    // ---- fliken Skärm: upplösning och uppdateringsfrekvens
+    {
+        auto* page = new QWidget;
+        auto* form = new QFormLayout(page);
+        const QString windows_default = QStringLiteral("Som i Windows");
+        int cur_hz = 0;
+        const QString cur = Win::CurrentDisplayMode(&cur_hz);
+        auto* res = new QComboBox;
+        res->addItem(windows_default);
+        res->addItems(Win::DisplayModes());
+        const QString saved_res = settings.value(QStringLiteral("display_resolution")).toString();
+        res->setCurrentIndex(std::max(0, res->findText(saved_res)));
+        auto* hz = new QComboBox;
+        auto fill_hz = [hz, res, windows_default](int keep) {
+            hz->clear();
+            hz->addItem(windows_default, 0);
+            int w = 0, h = 0;
+            const QStringList parts = res->currentText().split(QLatin1Char('x'));
+            if (parts.size() == 2) {
+                w = parts[0].toInt();
+                h = parts[1].toInt();
+            }
+            for (const int r : Win::RefreshRates(w, h)) {
+                hz->addItem(QStringLiteral("%1 Hz").arg(r), r);
+            }
+            const int i = hz->findData(keep);
+            hz->setCurrentIndex(i >= 0 ? i : 0);
+        };
+        fill_hz(settings.value(QStringLiteral("display_refresh")).toInt());
+        connect(res, &QComboBox::currentIndexChanged, this, [fill_hz, hz] { fill_hz(hz->currentData().toInt()); });
+        getters[QStringLiteral("display_resolution")] = [res, windows_default] {
+            return QJsonValue(res->currentText() == windows_default ? QString{} : res->currentText());
+        };
+        getters[QStringLiteral("display_refresh")] = [hz] { return QJsonValue(hz->currentData().toInt()); };
+        form->addRow(QStringLiteral("Upplösning"), res);
+        form->addRow(QStringLiteral("Uppdateringsfrekvens"), hz);
+        auto* info = new QLabel(
+            QStringLiteral("Just nu: %1 i %2 Hz.\n\nGäller medan kiosken körs – Windows egen inställning "
+                           "ändras inte och kommer tillbaka när kiosken avslutas. När du sparar får du "
+                           "15 sekunder att godkänna, annars går skärmen tillbaka av sig själv.")
+                .arg(cur)
+                .arg(cur_hz));
+        info->setWordWrap(true);
+        info->setStyleSheet(QStringLiteral("color: gray;"));
+        form->addRow(info);
+        tabs->addTab(page, QStringLiteral("Skärm"));
     }
 
     status = new QLabel;

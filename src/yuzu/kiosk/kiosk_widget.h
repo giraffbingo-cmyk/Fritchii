@@ -136,6 +136,7 @@ private:
     bool Tracked() const;
     quintptr WindowHandle() const;
     QString LockBackup() const;
+    void ApplyDisplay();
 
     // ritning
     struct Layout {
@@ -200,6 +201,7 @@ private:
     QList<Button> buttons;
     bool pointer_override = false; // muspekarläge i Witchs menyer
     bool cursor_hidden = false;
+    bool display_changed = false;
 };
 
 } // namespace Kiosk

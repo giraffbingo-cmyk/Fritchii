@@ -68,6 +68,8 @@ struct Settings {
     bool always_on_top = true;
     bool hide_windows = true; // aktivitetsfält, Windows-tangent, Alt+Tab, aviseringar
     bool hide_gamebar = true; // Xbox-knappen öppnar inte Windows Xbox Game Bar
+    QString display_resolution; // "1920x1080", tomt = som i Windows
+    int display_refresh = 0;    // Hz, 0 = som i Windows
     QString bg_mode = QStringLiteral("Toning"); // Enfärgad, Toning, Bild
     QString background_image;
     QString font_family = QStringLiteral("Segoe UI");

@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <QList>
 #include <QSet>
 #include <QString>
 #include <QStringList>
@@ -47,6 +48,14 @@ bool IsForeground(quintptr hwnd);
 /// hide_gamebar: Xbox-knappen öppnar inte Windows egen Xbox Game Bar.
 void Lock(bool hide_windows, bool hide_gamebar, const QString& backup_file);
 void Unlock(const QString& backup_file);
+
+/// Skärmens upplösning och uppdateringsfrekvens (huvudskärmen).
+QStringList DisplayModes();                       // "1920x1080", störst först
+QList<int> RefreshRates(int width, int height);   // Hz som går för upplösningen
+QString CurrentDisplayMode(int* hz);              // "1920x1080" och nuvarande Hz
+/// Byter läge medan kiosken körs (Windows egen inställning ändras inte). 0 = behåll.
+bool SetDisplayMode(int width, int height, int hz, QString* error);
+void RestoreDisplayMode();                        // tillbaka till Windows inställning
 
 /// Muspekaren
 void MoveCursorBy(int dx, int dy);

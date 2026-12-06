@@ -3,6 +3,8 @@
 
 #include "yuzu/kiosk/kiosk_win.h"
 
+#include <algorithm>
+#include <functional>
 #include <iterator>
 #include <map>
 #include <vector>
@@ -13,6 +15,8 @@
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QList>
+#include <QPair>
 
 #include "yuzu/kiosk/kiosk_config.h"
 
@@ -398,6 +402,90 @@ void ParkCursor() {
     SetCursorPos(GetSystemMetrics(SM_CXSCREEN) - 1, GetSystemMetrics(SM_CYSCREEN) - 1);
 }
 
+QStringList DisplayModes() {
+    QList<QPair<int, int>> sizes;
+    DEVMODEW dm{};
+    dm.dmSize = sizeof(dm);
+    for (DWORD i = 0; EnumDisplaySettingsW(nullptr, i, &dm); ++i) {
+        const QPair<int, int> sz(int(dm.dmPelsWidth), int(dm.dmPelsHeight));
+        if (dm.dmBitsPerPel >= 32 && sz.first >= 640 && !sizes.contains(sz)) {
+            sizes << sz;
+        }
+    }
+    std::sort(sizes.begin(), sizes.end(), [](const QPair<int, int>& a, const QPair<int, int>& b) {
+        return a.first * a.second > b.first * b.second;
+    });
+    QStringList out;
+    for (const auto& s : sizes) {
+        out << QStringLiteral("%1x%2").arg(s.first).arg(s.second);
+    }
+    return out;
+}
+
+QList<int> RefreshRates(int width, int height) {
+    QList<int> out;
+    DEVMODEW dm{};
+    dm.dmSize = sizeof(dm);
+    for (DWORD i = 0; EnumDisplaySettingsW(nullptr, i, &dm); ++i) {
+        const int hz = int(dm.dmDisplayFrequency);
+        if ((width == 0 || (int(dm.dmPelsWidth) == width && int(dm.dmPelsHeight) == height)) &&
+            dm.dmBitsPerPel >= 32 && hz > 1 && !out.contains(hz)) {
+            out << hz;
+        }
+    }
+    std::sort(out.begin(), out.end(), std::greater<int>());
+    return out;
+}
+
+QString CurrentDisplayMode(int* hz) {
+    DEVMODEW dm{};
+    dm.dmSize = sizeof(dm);
+    if (!EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &dm)) {
+        *hz = 0;
+        return {};
+    }
+    *hz = int(dm.dmDisplayFrequency);
+    return QStringLiteral("%1x%2").arg(dm.dmPelsWidth).arg(dm.dmPelsHeight);
+}
+
+bool SetDisplayMode(int width, int height, int hz, QString* error) {
+    DEVMODEW dm{};
+    dm.dmSize = sizeof(dm);
+    if (!EnumDisplaySettingsW(nullptr, ENUM_REGISTRY_SETTINGS, &dm)) {
+        *error = QStringLiteral("Kunde inte läsa skärmens inställningar.");
+        return false;
+    }
+    dm.dmFields = 0;
+    if (width > 0 && height > 0) {
+        dm.dmPelsWidth = DWORD(width);
+        dm.dmPelsHeight = DWORD(height);
+        dm.dmFields |= DM_PELSWIDTH | DM_PELSHEIGHT;
+    }
+    if (hz > 0) {
+        dm.dmDisplayFrequency = DWORD(hz);
+        dm.dmFields |= DM_DISPLAYFREQUENCY;
+    }
+    if (!dm.dmFields) {
+        RestoreDisplayMode();
+        return true;
+    }
+    // CDS_FULLSCREEN: tillfälligt, Windows går tillbaka när kiosken avslutas
+    const LONG r = ChangeDisplaySettingsExW(nullptr, &dm, nullptr, CDS_FULLSCREEN, nullptr);
+    if (r != DISP_CHANGE_SUCCESSFUL) {
+        *error = r == DISP_CHANGE_BADMODE ? QStringLiteral("Skärmen klarar inte %1x%2 i %3 Hz.")
+                                                .arg(width)
+                                                .arg(height)
+                                                .arg(hz)
+                                          : QStringLiteral("Windows kunde inte byta upplösning (fel %1).").arg(r);
+        return false;
+    }
+    return true;
+}
+
+void RestoreDisplayMode() {
+    ChangeDisplaySettingsExW(nullptr, nullptr, nullptr, 0, nullptr);
+}
+
 bool IsForeground(quintptr handle) {
     return GetForegroundWindow() == reinterpret_cast<HWND>(handle);
 }
@@ -557,6 +645,20 @@ bool IsForeground(quintptr) {
     return true;
 }
 void Lock(bool, bool, const QString&) {}
+QStringList DisplayModes() {
+    return {};
+}
+QList<int> RefreshRates(int, int) {
+    return {};
+}
+QString CurrentDisplayMode(int* hz) {
+    *hz = 0;
+    return {};
+}
+bool SetDisplayMode(int, int, int, QString*) {
+    return true;
+}
+void RestoreDisplayMode() {}
 void Unlock(const QString&) {}
 
 #endif

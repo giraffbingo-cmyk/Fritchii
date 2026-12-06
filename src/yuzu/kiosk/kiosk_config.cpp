@@ -173,6 +173,8 @@ bool Config::Load(const QString& p) {
     s.fanart_bg = Bool(st, "fanart_bg", s.fanart_bg);
     s.always_on_top = Bool(st, "always_on_top", s.always_on_top);
     s.hide_windows = Bool(st, "hide_windows", s.hide_windows);
+    s.display_resolution = Str(st, "display_resolution");
+    s.display_refresh = int(Num(st, "display_refresh", 0));
     s.bg_mode = Str(st, "bg_mode", s.bg_mode);
     s.background_image = ExpandEnv(Str(st, "background_image"));
     s.font_family = Str(st, "font_family", s.font_family);

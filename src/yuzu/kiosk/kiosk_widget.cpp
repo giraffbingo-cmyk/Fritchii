@@ -14,6 +14,7 @@
 #include <QJsonObject>
 #include <QKeyEvent>
 #include <QLinearGradient>
+#include <QMessageBox>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
@@ -92,7 +93,13 @@ KioskWidget::KioskWidget(Host host_, QWidget* parent) : QWidget(parent), host(st
     pad.deadzone = cfg.s.deadzone;
     pad.speed = cfg.s.cursor_speed;
     Win::Lock(cfg.s.hide_windows, cfg.s.hide_gamebar, LockBackup());
-    connect(qApp, &QCoreApplication::aboutToQuit, this, [this] { Win::Unlock(LockBackup()); });
+    ApplyDisplay();
+    connect(qApp, &QCoreApplication::aboutToQuit, this, [this] {
+        Win::Unlock(LockBackup());
+        if (display_changed) {
+            Win::RestoreDisplayMode();
+        }
+    });
     QTimer::singleShot(600, this, [this] { // kiosken överst från start
         if (state == State::Menu) {
             BringFront();
@@ -121,6 +128,30 @@ KioskWidget::KioskWidget(Host host_, QWidget* parent) : QWidget(parent), host(st
 KioskWidget::~KioskWidget() {
     pad.Release();
     Win::Unlock(LockBackup());
+}
+
+void KioskWidget::ApplyDisplay() {
+    const QStringList parts = cfg.s.display_resolution.split(QLatin1Char('x'));
+    const int w = parts.size() == 2 ? parts[0].toInt() : 0;
+    const int h = parts.size() == 2 ? parts[1].toInt() : 0;
+    if (w == 0 && cfg.s.display_refresh == 0) {
+        if (display_changed) {
+            Win::RestoreDisplayMode();
+            display_changed = false;
+        }
+    } else {
+        QString err;
+        if (Win::SetDisplayMode(w, h, cfg.s.display_refresh, &err)) {
+            display_changed = true;
+        } else {
+            Flash(err, QColor(0xff, 0x6b, 0x6b));
+        }
+    }
+    QTimer::singleShot(500, this, [this] { // fönstret följer den nya skärmstorleken
+        host.enter_fullscreen();
+        EnsureVisible();
+        update();
+    });
 }
 
 QString KioskWidget::LockBackup() const {
@@ -402,6 +433,9 @@ void KioskWidget::Finish(const QString& reason) {
     }
     pending_load.reset();
     const bool was_running = bool(run);
+    if (was_running && display_changed) {
+        ApplyDisplay(); // ett spel kan ha bytt upplösning
+    }
     if (run) {
         cfg.LogSession(run->game, run->start_ms, NowMs(), reason);
         run.reset();
@@ -625,9 +659,37 @@ void KioskWidget::OpenSettings() {
         return;
     }
     if (result == QDialog::Accepted) {
+        const QString old_res = cfg.s.display_resolution;
+        const int old_hz = cfg.s.display_refresh;
         LoadConfig();
         ApplySettings();
         Flash(QStringLiteral("Inställningarna är sparade."));
+        if (old_res != cfg.s.display_resolution || old_hz != cfg.s.display_refresh) {
+            ApplyDisplay();
+            // som i Windows: godkänn inom 15 sekunder, annars tillbaka
+            QMessageBox box(QMessageBox::Question, QStringLiteral("Skärm"),
+                            QStringLiteral("Vill du behålla den nya upplösningen?\nDen återställs om "
+                                           "15 sekunder om du inte svarar."),
+                            QMessageBox::Yes | QMessageBox::No, window());
+            box.setDefaultButton(QMessageBox::No);
+            QTimer::singleShot(15000, &box, [&box] { box.done(QMessageBox::No); });
+            pointer_override = true;
+            state = State::Dialog;
+            const int keep = box.exec();
+            pad.Release();
+            pointer_override = false;
+            state = State::Menu;
+            if (keep != QMessageBox::Yes) {
+                QJsonObject st = cfg.raw.value(QStringLiteral("settings")).toObject();
+                st.insert(QStringLiteral("display_resolution"), old_res);
+                st.insert(QStringLiteral("display_refresh"), old_hz);
+                cfg.raw.insert(QStringLiteral("settings"), st);
+                cfg.Save();
+                LoadConfig();
+                ApplyDisplay();
+                Flash(QStringLiteral("Skärmen är återställd."));
+            }
+        }
     }
     setFocus();
     update();
