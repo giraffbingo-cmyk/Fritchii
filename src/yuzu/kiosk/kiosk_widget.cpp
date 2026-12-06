@@ -798,7 +798,9 @@ void KioskWidget::PollPad() {
     const bool pointer = pointer_override || (cfg.s.pad_pointer && state == State::Menu);
     const QStringList ev = pad.Poll(active, pointer);
     if (!ev.isEmpty()) {
-        HandleEvents(ev);
+        // Köas, så att fönster som öppnas av en knapptryckning (inställningar, spel, frågor) inte
+        // stoppar kontrollen: Qt kör aldrig samma timer igen medan den fortfarande arbetar.
+        QMetaObject::invokeMethod(this, [this, ev] { HandleEvents(ev); }, Qt::QueuedConnection);
     }
 }
 
