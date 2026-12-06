@@ -1358,6 +1358,9 @@ void MainWindow::LinkActionShortcut(QAction* action, const QString& action_name,
     action->setAutoRepeat(false);
 
     this->addAction(action);
+    if (kiosk_mode) { // kiosken: Xbox-knappen ska bara öppna kioskens egen meny
+        return;
+    }
 
     auto* controller =
         QtCommon::system->HIDCore().GetEmulatedController(Core::HID::NpadIdType::Player1);
@@ -1409,8 +1412,10 @@ void MainWindow::InitializeHotkeys() {
         const auto* controller_hotkey = hotkey_registry.GetControllerHotkey(
             main_window.toStdString(), action_name.toStdString(), controller);
         connect(hotkey, &QShortcut::activated, this, function);
-        connect(controller_hotkey, &ControllerShortcut::Activated, this, function,
-                Qt::QueuedConnection);
+        if (!kiosk_mode) {
+            connect(controller_hotkey, &ControllerShortcut::Activated, this, function,
+                    Qt::QueuedConnection);
+        }
     };
 
     connect_shortcut(QStringLiteral("Exit Fullscreen"), [&] {

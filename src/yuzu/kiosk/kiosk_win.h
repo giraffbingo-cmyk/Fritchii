@@ -39,6 +39,15 @@ void RestoreWindows(const QSet<quint32>& pids);
 void ForceForeground(quintptr hwnd);
 void SetTopmost(quintptr hwnd, bool on);
 
+/// Är fönstret det som har fokus just nu?
+bool IsForeground(quintptr hwnd);
+
+/// Låsning medan kiosken körs. Allt återställs med Unlock, även efter en krasch (nästa start).
+/// hide_windows: dölj aktivitetsfältet, spärra Windows-tangenten/Alt+Tab/Ctrl+Esc, inga aviseringar.
+/// hide_gamebar: Xbox-knappen öppnar inte Windows egen Xbox Game Bar.
+void Lock(bool hide_windows, bool hide_gamebar, const QString& backup_file);
+void Unlock(const QString& backup_file);
+
 /// Muspekaren
 void MoveCursorBy(int dx, int dy);
 void MouseButton(bool left, bool down);

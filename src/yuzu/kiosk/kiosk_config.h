@@ -65,6 +65,8 @@ struct Settings {
     bool logging = true;
     bool fanart_bg = false;
     bool always_on_top = true;
+    bool hide_windows = true; // aktivitetsfält, Windows-tangent, Alt+Tab, aviseringar
+    bool hide_gamebar = true; // Xbox-knappen öppnar inte Windows Xbox Game Bar
     QString bg_mode = QStringLiteral("Toning"); // Enfärgad, Toning, Bild
     QString background_image;
     QString font_family = QStringLiteral("Segoe UI");

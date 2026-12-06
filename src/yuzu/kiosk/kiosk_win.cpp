@@ -9,7 +9,10 @@
 
 #include <QCoreApplication>
 #include <QDir>
+#include <QFile>
 #include <QFileInfo>
+#include <QJsonDocument>
+#include <QJsonObject>
 
 #include "yuzu/kiosk/kiosk_config.h"
 
@@ -383,6 +386,134 @@ void ParkCursor() {
     SetCursorPos(GetSystemMetrics(SM_CXSCREEN) - 1, GetSystemMetrics(SM_CYSCREEN) - 1);
 }
 
+bool IsForeground(quintptr handle) {
+    return GetForegroundWindow() == reinterpret_cast<HWND>(handle);
+}
+
+namespace {
+
+HHOOK key_hook = nullptr;
+
+LRESULT CALLBACK KeyHook(int code, WPARAM wp, LPARAM lp) {
+    if (code == HC_ACTION) {
+        const auto* kb = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lp);
+        const bool alt = kb->flags & LLKHF_ALTDOWN;
+        const bool ctrl = GetAsyncKeyState(VK_CONTROL) & 0x8000;
+        if (kb->vkCode == VK_LWIN || kb->vkCode == VK_RWIN ||   // Start-menyn
+            (kb->vkCode == VK_TAB && alt) ||                    // Alt+Tab
+            (kb->vkCode == VK_ESCAPE && (alt || ctrl))) {       // Alt+Esc, Ctrl+Esc
+            return 1;
+        }
+    }
+    return CallNextHookEx(key_hook, code, wp, lp);
+}
+
+void SetTaskbarVisible(bool visible) {
+    for (const wchar_t* cls : {L"Shell_TrayWnd", L"Shell_SecondaryTrayWnd"}) {
+        HWND h = FindWindowExW(nullptr, nullptr, cls, nullptr);
+        while (h) {
+            ShowWindow(h, visible ? SW_SHOW : SW_HIDE);
+            h = FindWindowExW(nullptr, h, cls, nullptr);
+        }
+    }
+}
+
+struct Tweak {
+    const wchar_t* path;
+    const wchar_t* name;
+    DWORD value;
+    bool gamebar; // annars: en del av ”dölj Windows”
+};
+const Tweak kTweaks[] = {
+    {L"Software\\Microsoft\\GameBar", L"UseNexusForGameBarEnabled", 0, true},
+    {L"Software\\Microsoft\\GameBar", L"ShowStartupPanel", 0, true},
+    {L"Software\\Microsoft\\Windows\\CurrentVersion\\PushNotifications", L"ToastEnabled", 0, false},
+};
+
+QString TweakKey(const Tweak& t) {
+    return QString::fromWCharArray(t.path) + QLatin1Char('\\') + QString::fromWCharArray(t.name);
+}
+
+} // namespace
+
+void Lock(bool hide_windows, bool hide_gamebar, const QString& backup_file) {
+    QJsonObject backup;
+    QFile in(backup_file);
+    if (in.open(QIODevice::ReadOnly)) { // finns kvar efter en krasch: behåll originalvärdena
+        backup = QJsonDocument::fromJson(in.readAll()).object();
+        in.close();
+    }
+    for (const auto& t : kTweaks) {
+        if (t.gamebar ? !hide_gamebar : !hide_windows) {
+            continue;
+        }
+        HKEY key = nullptr;
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, t.path, 0, nullptr, 0, KEY_READ | KEY_WRITE, nullptr,
+                            &key, nullptr) != ERROR_SUCCESS) {
+            continue;
+        }
+        const QString k = TweakKey(t);
+        if (!backup.contains(k)) {
+            DWORD old = 0, size = sizeof(old), type = 0;
+            const bool had = RegQueryValueExW(key, t.name, nullptr, &type,
+                                              reinterpret_cast<BYTE*>(&old), &size) == ERROR_SUCCESS &&
+                             type == REG_DWORD;
+            backup.insert(k, had ? QJsonValue(qint64(old)) : QJsonValue());
+        }
+        RegSetValueExW(key, t.name, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&t.value), sizeof(DWORD));
+        RegCloseKey(key);
+    }
+    if (!backup.isEmpty()) {
+        QDir().mkpath(QFileInfo(backup_file).absolutePath());
+        QFile out(backup_file);
+        if (out.open(QIODevice::WriteOnly)) {
+            out.write(QJsonDocument(backup).toJson());
+        }
+    }
+    if (hide_gamebar) { // Game Bar som redan körs stängs
+        Terminate(GamePids(QStringLiteral("GameBar.exe"), {}, 0));
+    }
+    if (hide_windows) {
+        SetTaskbarVisible(false);
+        if (!key_hook) {
+            key_hook = SetWindowsHookExW(WH_KEYBOARD_LL, KeyHook, GetModuleHandleW(nullptr), 0);
+        }
+    }
+}
+
+void Unlock(const QString& backup_file) {
+    if (key_hook) {
+        UnhookWindowsHookEx(key_hook);
+        key_hook = nullptr;
+    }
+    SetTaskbarVisible(true);
+    QFile in(backup_file);
+    if (!in.open(QIODevice::ReadOnly)) {
+        return;
+    }
+    const QJsonObject backup = QJsonDocument::fromJson(in.readAll()).object();
+    in.close();
+    for (const auto& t : kTweaks) {
+        const QString k = TweakKey(t);
+        if (!backup.contains(k)) {
+            continue;
+        }
+        HKEY key = nullptr;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, t.path, 0, KEY_WRITE, &key) != ERROR_SUCCESS) {
+            continue;
+        }
+        const QJsonValue v = backup.value(k);
+        if (v.isNull()) {
+            RegDeleteValueW(key, t.name);
+        } else {
+            const DWORD old = DWORD(v.toInteger());
+            RegSetValueExW(key, t.name, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&old), sizeof(DWORD));
+        }
+        RegCloseKey(key);
+    }
+    QFile::remove(backup_file);
+}
+
 #else // inte Windows: kiosken visar bara Switch-spel
 
 QString LnkTarget(const QString&) {
@@ -410,6 +541,11 @@ void MoveCursorBy(int, int) {}
 void MouseButton(bool, bool) {}
 void MouseWheel(int) {}
 void ParkCursor() {}
+bool IsForeground(quintptr) {
+    return true;
+}
+void Lock(bool, bool, const QString&) {}
+void Unlock(const QString&) {}
 
 #endif
 

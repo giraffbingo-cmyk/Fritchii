@@ -115,7 +115,8 @@ private:
     void Activate(const QString& id);
     void Flash(const QString& text, const QColor& color = {});
     void BringFront();
-    void HideWindow();
+    void LowerWindow();
+    void AskConfirm(const QString& action);
     void Select(int index);
     void Nav(const QString& dir);
     void ChangeColumns(int delta);
@@ -124,6 +125,7 @@ private:
     QSet<quint32> RunningPids() const;
     bool Tracked() const;
     quintptr WindowHandle() const;
+    QString LockBackup() const;
 
     // ritning
     struct Layout {
@@ -164,6 +166,7 @@ private:
     int pin_focus = 0;
     int pause_focus = 0;
     int confirm_focus = 1; // Avbryt är förvalt
+    QString confirm_action;
     QString pin_text;
     QString pin_action;
     int header_focus = -1; // ⧉ på kontrollen: knapparna i rubrikraden

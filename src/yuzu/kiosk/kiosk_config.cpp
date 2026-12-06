@@ -172,6 +172,7 @@ bool Config::Load(const QString& p) {
     s.logging = Bool(st, "logging", s.logging);
     s.fanart_bg = Bool(st, "fanart_bg", s.fanart_bg);
     s.always_on_top = Bool(st, "always_on_top", s.always_on_top);
+    s.hide_windows = Bool(st, "hide_windows", s.hide_windows);
     s.bg_mode = Str(st, "bg_mode", s.bg_mode);
     s.background_image = ExpandEnv(Str(st, "background_image"));
     s.font_family = Str(st, "font_family", s.font_family);
@@ -191,6 +192,7 @@ bool Config::Load(const QString& p) {
     s.guide_action = Str(pad, "guide", s.guide_action);
     s.cursor_speed = Num(pad, "cursor_speed", s.cursor_speed);
     s.deadzone = Num(pad, "deadzone", s.deadzone);
+    s.hide_gamebar = Bool(pad, "hide_gamebar", s.hide_gamebar);
 
     const QJsonObject th = st.value(QStringLiteral("theme")).toObject();
     s.theme.bg = Col(th, "bg", s.theme.bg);

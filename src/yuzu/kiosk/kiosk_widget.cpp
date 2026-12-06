@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 
+#include <QCoreApplication>
 #include <QDateTime>
 #include <QFileInfo>
 #include <QJsonArray>
@@ -88,6 +89,13 @@ KioskWidget::KioskWidget(Host host_, QWidget* parent) : QWidget(parent), host(st
 
     pad.deadzone = cfg.s.deadzone;
     pad.speed = cfg.s.cursor_speed;
+    Win::Lock(cfg.s.hide_windows, cfg.s.hide_gamebar, LockBackup());
+    connect(qApp, &QCoreApplication::aboutToQuit, this, [this] { Win::Unlock(LockBackup()); });
+    QTimer::singleShot(600, this, [this] { // kiosken överst från start
+        if (state == State::Menu) {
+            BringFront();
+        }
+    });
 
     connect(&pad_timer, &QTimer::timeout, this, &KioskWidget::PollPad);
     if (cfg.s.pad_enabled) {
@@ -110,6 +118,12 @@ KioskWidget::KioskWidget(Host host_, QWidget* parent) : QWidget(parent), host(st
 
 KioskWidget::~KioskWidget() {
     pad.Release();
+    Win::Unlock(LockBackup());
+}
+
+QString KioskWidget::LockBackup() const {
+    const QString dir = cfg.folder.isEmpty() ? QCoreApplication::applicationDirPath() : cfg.folder;
+    return dir + QStringLiteral("/.bildcache/witch_windows_backup.json");
 }
 
 void KioskWidget::LoadConfig() {
@@ -153,6 +167,8 @@ void KioskWidget::ApplySettings() {
         pad_timer.stop();
     }
     images.clear();
+    Win::Unlock(LockBackup());
+    Win::Lock(cfg.s.hide_windows, cfg.s.hide_gamebar, LockBackup());
     Win::SetTopmost(WindowHandle(), cfg.s.always_on_top);
     EnsureVisible();
     update();
@@ -232,10 +248,13 @@ void KioskWidget::LaunchPc(Game g) {
     run->seen = !already.isEmpty();
     run->limit_minutes = g.session_minutes >= 0 ? g.session_minutes : cfg.s.session_minutes;
     state = State::Pc;
-    HideWindow();
+    cover_title = QStringLiteral("Startar %1 …").arg(g.name);
+    cover_sub = QStringLiteral("Spelet visas strax.");
+    LowerWindow(); // kiosken ligger kvar bakom spelet, så att skrivbordet aldrig syns
     if (!already.isEmpty()) {
         Win::RestoreWindows(already);
     }
+    update();
 }
 
 QSet<quint32> KioskWidget::RunningPids() const {
@@ -256,7 +275,16 @@ void KioskWidget::Watch() {
     }
     const qint64 elapsed = NowMs() - run->start_ms;
     if (!run->is_switch && Tracked()) {
-        if (!RunningPids().isEmpty()) {
+        const QSet<quint32> pids = RunningPids();
+        if (!pids.isEmpty()) {
+            if (!run->seen || (state == State::Pc && elapsed < 20000 && Win::IsForeground(WindowHandle()))) {
+                Win::RestoreWindows(pids); // spelet fram, framför kiosken
+            }
+            if (!run->seen) {
+                cover_title = QStringLiteral("%1 körs").arg(run->game.name);
+                cover_sub = QStringLiteral("Tryck på Xbox-knappen för menyn.");
+                update();
+            }
             run->seen = true;
         } else if (run->seen || elapsed > qint64(cfg.s.startup_grace_seconds * 1000)) {
             Finish(QStringLiteral("spelare"));
@@ -385,8 +413,7 @@ void KioskWidget::ShowPause() {
         setVisible(true);
         setFocus();
     } else {
-        Win::MinimizeWindows(RunningPids());
-        BringFront();
+        BringFront(); // kiosken överst, spelet ligger kvar bakom
     }
     update();
 }
@@ -404,8 +431,9 @@ void KioskWidget::Resume() {
         host.resume_emu();
     } else {
         state = State::Pc;
-        HideWindow();
+        LowerWindow();
         Win::RestoreWindows(RunningPids());
+        update();
     }
 }
 
@@ -438,9 +466,8 @@ void KioskWidget::LeaveEmuMenus() {
 
 // ------------------------------------------------------------------ fönstret
 
-void KioskWidget::HideWindow() {
-    Win::SetTopmost(WindowHandle(), false);
-    window()->hide();
+void KioskWidget::LowerWindow() {
+    Win::SetTopmost(WindowHandle(), false); // fönstret döljs aldrig: det är bakgrunden bakom spelet
 }
 
 void KioskWidget::BringFront() {
@@ -471,8 +498,13 @@ void KioskWidget::AskExit() {
         AskPin(QStringLiteral("quit"));
         return;
     }
-    state = State::Confirm; // fråga alltid först: ett knapptryck ska aldrig stänga kiosken
-    confirm_focus = 1;
+    AskConfirm(QStringLiteral("quit")); // fråga alltid först: ett knapptryck ska aldrig stänga kiosken
+}
+
+void KioskWidget::AskConfirm(const QString& action) {
+    confirm_action = action;
+    state = State::Confirm;
+    confirm_focus = 1; // Avbryt är förvalt
     update();
 }
 
@@ -605,12 +637,16 @@ void KioskWidget::Activate(const QString& id) {
         state = State::Menu;
         host.quit();
     } else if (id == QStringLiteral("confirm:cancel")) {
-        state = State::Menu;
+        state = confirm_action == QStringLiteral("close") ? State::Paused : State::Menu;
         update();
     } else if (id == QStringLiteral("resume")) {
         Resume();
     } else if (id == QStringLiteral("close")) {
-        CloseRunning(QStringLiteral("stängd i kiosken"));
+        AskConfirm(QStringLiteral("close"));
+    } else if (id == QStringLiteral("confirm:close")) {
+        state = State::Paused;
+        Tracked() ? CloseRunning(QStringLiteral("stängd i kiosken"))
+                  : Finish(QStringLiteral("stängd i kiosken"));
     } else if (id == QStringLiteral("emu")) {
         OpenEmuMenus();
     } else if (id.startsWith(QStringLiteral("pin:"))) {
@@ -644,15 +680,8 @@ void KioskWidget::HandleEvents(const QStringList& ev) {
         switch (state) {
         case State::Pc:
         case State::Switch:
-            if (has("back_combo") && !Tracked()) {
-                Finish(QStringLiteral("spelare"));
-            } else if (cfg.s.guide_action == QStringLiteral("Av") && has("guide")) {
-                // Xbox-knappen gör ingenting under spel
-            } else if (cfg.s.guide_action.startsWith(QStringLiteral("Stäng")) && has("guide")) {
-                CloseRunning(QStringLiteral("xbox-knappen"));
-            } else if (!Tracked()) {
-                Finish(QStringLiteral("xbox-knappen"));
-            } else {
+            // Xbox-knappen stänger aldrig något själv: den visar menyn, som frågar först
+            if (!(cfg.s.guide_action == QStringLiteral("Av") && has("guide"))) {
                 ShowPause();
             }
             break;
@@ -727,7 +756,7 @@ void KioskWidget::HandleEvents(const QStringList& ev) {
             Resume();
             return;
         } else if (has("y")) {
-            Activate(QStringLiteral("close"));
+            AskConfirm(QStringLiteral("close"));
             return;
         } else if ((has("x") || has("menu")) && run && run->is_switch) {
             OpenEmuMenus();
@@ -740,7 +769,7 @@ void KioskWidget::HandleEvents(const QStringList& ev) {
         if (has("left") || has("right")) {
             confirm_focus = 1 - confirm_focus;
         } else if (has("a")) {
-            Activate(confirm_focus == 0 ? QStringLiteral("confirm:quit")
+            Activate(confirm_focus == 0 ? QStringLiteral("confirm:") + confirm_action
                                         : QStringLiteral("confirm:cancel"));
             return;
         } else if (has("b") || has("view")) {
@@ -817,7 +846,7 @@ void KioskWidget::keyPressEvent(QKeyEvent* event) {
             confirm_focus = 1 - confirm_focus;
             update();
         } else if (k == Qt::Key_Return || k == Qt::Key_Enter || k == Qt::Key_Space) {
-            Activate(confirm_focus == 0 ? QStringLiteral("confirm:quit")
+            Activate(confirm_focus == 0 ? QStringLiteral("confirm:") + confirm_action
                                         : QStringLiteral("confirm:cancel"));
         } else if (k == Qt::Key_Escape) {
             Activate(QStringLiteral("confirm:cancel"));
@@ -1668,13 +1697,22 @@ void KioskWidget::DrawConfirm(QPainter& p) {
     p.drawRect(box.adjusted(1, 1, -2, -2));
     p.setPen(t.tile_text);
     p.setFont(Font(24, true));
-    p.drawText(QRect(box.x(), box.y() + 28, box.width(), 40), Qt::AlignCenter,
-               QStringLiteral("Vill du avsluta kiosken?"));
+    const bool closing_game = confirm_action == QStringLiteral("close");
+    const QString name = run ? run->game.name : QString{};
+    p.drawText(QRect(box.x() + 10, box.y() + 22, box.width() - 20, 40), Qt::AlignCenter,
+               closing_game ? QStringLiteral("Vill du stänga %1?").arg(name)
+                            : QStringLiteral("Vill du avsluta kiosken?"));
+    if (closing_game) {
+        p.setPen(t.muted);
+        p.setFont(Font(14));
+        p.drawText(QRect(box.x() + 10, box.y() + 66, box.width() - 20, 30), Qt::AlignCenter,
+                   QStringLiteral("Det som inte är sparat i spelet kan försvinna."));
+    }
     p.setFont(Font(17, true));
     const QRect quit_r(box.x() + 40, box.y() + 120, 210, 54);
     const QRect cancel_r(box.right() - 250, box.y() + 120, 210, 54);
-    DrawButton(p, quit_r, QStringLiteral("⏻  Avsluta"), QStringLiteral("confirm:quit"),
-               confirm_focus == 0, true);
+    DrawButton(p, quit_r, closing_game ? QStringLiteral("✖  Stäng spelet") : QStringLiteral("⏻  Avsluta"),
+               QStringLiteral("confirm:") + confirm_action, confirm_focus == 0, true);
     DrawButton(p, cancel_r, QStringLiteral("Avbryt   (B)"), QStringLiteral("confirm:cancel"),
                confirm_focus == 1);
     p.setPen(QPen(t.tile_text, 2));
@@ -1687,8 +1725,12 @@ void KioskWidget::paintEvent(QPaintEvent*) {
     p.setRenderHint(QPainter::Antialiasing);
     p.setRenderHint(QPainter::TextAntialiasing);
     buttons.clear();
-    if (state == State::Starting || state == State::Stopping) {
-        DrawCover(p);
+    if (state == State::Starting || state == State::Stopping || state == State::Pc ||
+        (state == State::Confirm && run)) {
+        DrawCover(p); // bakom ett PC-spel: aldrig skrivbordet
+        if (state == State::Confirm) {
+            DrawConfirm(p);
+        }
         return;
     }
     const Layout l = ComputeLayout();
